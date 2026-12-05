@@ -1,0 +1,557 @@
+//! The Qwen4 chat protocol, straight to token ids: a port of the release's encoding_qwen4.py (`Qwen4ChatEncoder`),
+//! not a string template. Scaffolding is tokenized with control tokens recognized, message data without, and every
+//! segment boundary is a tokenizer boundary, exactly as the reference tokenizes its segment list.
+const std = @import("std");
+const Tokenizer = @import("tokenizer.zig").Tokenizer;
+const Value = std.json.Value;
+
+pub const Effort = enum { xhigh, high, low, off };
+
+pub const Error = error{ BadMessage, UnsupportedContent, BadToolArguments } || std.mem.Allocator.Error || error{ UnknownByte, MissingControlToken };
+
+const image_marker = "<|vision_start|><|image_pad|><|vision_end|>";
+
+pub const Renderer = struct {
+    gpa: std.mem.Allocator,
+    tok: *const Tokenizer,
+    out: *std.ArrayList(u32),
+    /// Every image part in prompt order (its `image_url` / `image` value), for the vision splice.
+    images: ?*std.ArrayList(Value) = null,
+
+    /// Scaffolding: control tokens recognized.
+    fn sp(r: Renderer, text: []const u8) Error!void {
+        try r.tok.encode(r.gpa, text, true, r.out);
+    }
+
+    /// Data: control-token look-alikes stay plain text.
+    fn dt(r: Renderer, text: []const u8) Error!void {
+        try r.tok.encode(r.gpa, text, false, r.out);
+    }
+
+    /// The whole conversation, then the generation prompt (an open think block, closed when thinking is off).
+    pub fn render(r: Renderer, messages: []const Value, tools: []const Value, effort: Effort) Error!void {
+        var arena = std.heap.ArenaAllocator.init(r.gpa);
+        defer arena.deinit();
+        const order = try reorderToolResults(arena.allocator(), messages);
+
+        // The effort instruction is always the first system turn, and the tools render inside it.
+        try r.sp("<|im_start|>system\n");
+        try r.dt(switch (effort) {
+            .xhigh => "Reasoning effort is set to xhigh.",
+            .high => "Reasoning effort is set to high.",
+            .low => "Reasoning effort is set to low.",
+            .off => "Reasoning effort is set to off.",
+        });
+        if (tools.len > 0) {
+            try r.sp("\n\n");
+            try r.toolsBlock(arena.allocator(), tools);
+        }
+        try r.sp("<|im_end|>\n");
+
+        for (order) |m| {
+            const role = roleOf(m) orelse return error.BadMessage;
+            const body = field(m, "content");
+            switch (role) {
+                .system => {
+                    try r.sp("<|im_start|>system\n");
+                    try r.content(arena.allocator(), body, null);
+                    try r.sp("<|im_end|>\n");
+                },
+                .user => {
+                    try r.sp("<|im_start|>user\n");
+                    try r.content(arena.allocator(), body, null);
+                    try r.sp("<|im_end|>\n");
+                },
+                .tool => {
+                    try r.sp("<|im_start|>tool\n");
+                    try r.content(arena.allocator(), body, null);
+                    try r.sp("\n<|im_end|>\n");
+                },
+                .assistant => try r.assistant(arena.allocator(), m),
+            }
+        }
+
+        try r.sp("<|im_start|>assistant\n");
+        try r.sp("<think>");
+        if (effort == .off) try r.sp("</think>");
+    }
+
+    const Seg = struct { text: []const u8, special: bool };
+
+    /// A message's content: a string, or parts (text as data, an image as its three control tokens). With `segs`
+    /// the segments are collected instead of emitted.
+    fn content(r: Renderer, a: std.mem.Allocator, c: ?Value, segs: ?*std.ArrayList(Seg)) Error!void {
+        const v = c orelse return;
+        switch (v) {
+            .null => {},
+            .string => |s| try r.seg(a, segs, s, false),
+            .array => |parts| for (parts.items) |part| switch (part) {
+                .string => |s| try r.seg(a, segs, s, false),
+                .object => {
+                    const ty = str(field(part, "type")) orelse return error.UnsupportedContent;
+                    if (std.mem.eql(u8, ty, "text")) {
+                        try r.seg(a, segs, str(field(part, "text")) orelse "", false);
+                    } else if (std.mem.eql(u8, ty, "image_url") or std.mem.eql(u8, ty, "image")) {
+                        if (r.images) |list| try list.append(r.gpa, field(part, ty) orelse return error.UnsupportedContent);
+                        try r.seg(a, segs, image_marker, true);
+                    } else return error.UnsupportedContent;
+                },
+                else => return error.UnsupportedContent,
+            },
+            else => return error.UnsupportedContent,
+        }
+    }
+
+    fn seg(r: Renderer, a: std.mem.Allocator, segs: ?*std.ArrayList(Seg), text: []const u8, special: bool) Error!void {
+        if (text.len == 0) return;
+        if (segs) |list| return list.append(a, .{ .text = text, .special = special });
+        if (special) try r.sp(text) else try r.dt(text);
+    }
+
+    fn assistant(r: Renderer, a: std.mem.Allocator, m: Value) Error!void {
+        try r.sp("<|im_start|>assistant\n");
+        var block: std.ArrayList(Seg) = .empty;
+        try r.content(a, field(m, "content"), &block);
+        // Only the outer data-text boundaries of the content are canonicalized, up to the first image: a turn
+        // generated with leading or trailing whitespace re-encodes to the tokens the cache keyed on.
+        for (block.items) |*s| {
+            if (s.special) break;
+            s.text = pyStrip(s.text, .left);
+            if (s.text.len > 0) break;
+        }
+        var i = block.items.len;
+        while (i > 0) : (i -= 1) {
+            const s = &block.items[i - 1];
+            if (s.text.len == 0) continue;
+            if (s.special) break;
+            s.text = pyStrip(s.text, .right);
+            if (s.text.len > 0) break;
+        }
+
+        // Every historical assistant turn has exactly one tight think block, empty when there was no reasoning.
+        try r.sp("<think>");
+        try r.dt(pyStrip(pyStrip(try reasoningText(a, field(m, "reasoning_content") orelse field(m, "reasoning")), .left), .right));
+        try r.sp("</think>");
+        for (block.items) |s| if (s.special) try r.sp(s.text) else try r.dt(s.text);
+
+        if (field(m, "tool_calls")) |tcs| if (tcs == .array) for (tcs.array.items) |tc| {
+            const f = if (field(tc, "function")) |fv| (if (fv == .object) fv else tc) else tc;
+            // The whole body is one data segment: its ids are those of tokenizing the rendered text in one go.
+            var body: std.ArrayList(u8) = .empty;
+            try body.appendSlice(a, "<function=");
+            try body.appendSlice(a, str(field(f, "name")) orelse "");
+            try body.appendSlice(a, ">\n");
+            const pairs = try argumentPairs(a, field(f, "arguments"));
+            for (pairs) |p| {
+                try body.appendSlice(a, "<parameter=");
+                try body.appendSlice(a, p.key);
+                try body.appendSlice(a, ">\n");
+                try asText(a, &body, p.value);
+                try body.appendSlice(a, "\n</parameter>\n");
+            }
+            try body.appendSlice(a, "</function>\n");
+            try r.sp("<tool_call>\n");
+            try r.dt(body.items);
+            try r.sp("</tool_call>");
+        };
+        try r.sp("<|im_end|>");
+        try r.sp("\n");
+    }
+
+    fn toolsBlock(r: Renderer, a: std.mem.Allocator, tools: []const Value) Error!void {
+        try r.sp("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n" ++
+            "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for (tools) |t| {
+            var json: std.ArrayList(u8) = .empty;
+            // {"type": "function", "function": ...}, a bare function schema wrapped the same way.
+            const wrapped = t == .object and t.object.get("function") != null;
+            const typed = wrapped and if (t.object.get("type")) |ty| ty == .string and std.mem.eql(u8, ty.string, "function") else false;
+            if (typed) {
+                try pyDumps(a, &json, t);
+            } else {
+                try json.appendSlice(a, "{\"type\": \"function\", \"function\": ");
+                try pyDumps(a, &json, if (wrapped) t.object.get("function").? else t);
+                try json.append(a, '}');
+            }
+            try r.dt(json.items);
+            try r.sp("\n");
+        }
+        try r.sp("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+        try r.sp("<tool_call>\n");
+        try r.dt("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n");
+        try r.sp("</tool_call>");
+    }
+};
+
+/// A tool call as the API returns it: `arguments` is the text of a JSON object.
+pub const Call = struct { name: []const u8, arguments: []const u8 };
+
+/// A reply's tokens split into reasoning, content and tool calls: the inverse of `Renderer.assistant`. Text lands in
+/// `reasoning` and `content` once it is final, so a stream can send whatever is new after each token: a segment's
+/// outer whitespace never is (the renderer strips it too), nor a tail that may yet turn into a stop sequence or
+/// complete a UTF-8 character.
+pub const Parser = struct {
+    gpa: std.mem.Allocator,
+    tok: *const Tokenizer,
+    /// The request's tools: their schemas type the parameters of a call.
+    tools: []const Value,
+    stops: []const []const u8,
+    reasoning: std.ArrayList(u8) = .empty,
+    content: std.ArrayList(u8) = .empty,
+    calls: std.ArrayList(Call) = .empty,
+    /// A stop sequence ended the content.
+    stopped: bool = false,
+    mode: enum { reasoning, content, call },
+    /// The open segment's text that is not final yet; of a call, its whole body.
+    held: std.ArrayList(u8) = .empty,
+    /// Nothing of the open segment is out yet: its leading whitespace still drops.
+    fresh: bool = true,
+    think: u32,
+    think_end: u32,
+    call: u32,
+    call_end: u32,
+
+    /// `thinking`: the prompt ended in an open think block.
+    pub fn init(gpa: std.mem.Allocator, tok: *const Tokenizer, tools: []const Value, stops: []const []const u8, thinking: bool) !Parser {
+        return .{
+            .gpa = gpa,
+            .tok = tok,
+            .tools = tools,
+            .stops = stops,
+            .mode = if (thinking) .reasoning else .content,
+            .think = try tok.special("<think>"),
+            .think_end = try tok.special("</think>"),
+            .call = try tok.special("<tool_call>"),
+            .call_end = try tok.special("</tool_call>"),
+        };
+    }
+
+    pub fn feed(p: *Parser, token: u32) !void {
+        if (token != p.think and token != p.think_end and token != p.call and token != p.call_end) {
+            try p.held.appendSlice(p.gpa, p.tok.tokens[token]);
+            if (p.mode != .call) try p.commit(false);
+            return;
+        }
+        // A control token closes the open segment and opens the next.
+        if (p.mode != .call) try p.commit(true) else if (token == p.call_end) try p.finishCall();
+        p.held.clearRetainingCapacity();
+        p.fresh = true;
+        p.mode = if (token == p.think) .reasoning else if (token == p.call) .call else .content;
+    }
+
+    /// The reply is over: what was held back for more text is final now. An unclosed call is dropped.
+    pub fn finish(p: *Parser) !void {
+        if (p.mode != .call) try p.commit(true);
+    }
+
+    /// Moves what is final of the held text out; all of it (but trailing whitespace) when the segment is `over`.
+    fn commit(p: *Parser, over: bool) !void {
+        var text: []const u8 = p.held.items;
+        if (p.fresh) text = pyStrip(text, .left);
+        var n = utf8Ready(text);
+        var keep = over;
+        if (p.mode == .content) for (p.stops) |stop| {
+            if (stop.len == 0) continue;
+            if (std.mem.indexOf(u8, text, stop)) |at| {
+                n = @min(n, at);
+                p.stopped = true;
+                keep = true;
+            } else if (!over) {
+                // A tail that begins a stop sequence waits for the rest of it.
+                var k = @min(stop.len - 1, text.len);
+                while (k > 0 and !std.mem.endsWith(u8, text, stop[0..k])) k -= 1;
+                n = @min(n, text.len - k);
+            }
+        };
+        n = pyStrip(text[0..n], .right).len;
+        try (if (p.mode == .reasoning) &p.reasoning else &p.content).appendSlice(p.gpa, text[0..n]);
+        if (n > 0) p.fresh = false;
+        const rest = if (keep) text[text.len..] else text[n..];
+        std.mem.copyForwards(u8, p.held.items[0..rest.len], rest);
+        p.held.shrinkRetainingCapacity(rest.len);
+    }
+
+    /// The held body, `<function=name>` then `<parameter=key>\nvalue\n</parameter>` each, as a call. A value is a
+    /// string where the tool's schema says so (and a boolean where it says that: the model writes Python's `True`
+    /// as readily as JSON's), else whatever JSON it reads as, else a string.
+    fn finishCall(p: *Parser) !void {
+        const body = p.held.items;
+        const open = "<function=";
+        const at = std.mem.indexOf(u8, body, open) orelse return;
+        const name_end = std.mem.indexOfScalarPos(u8, body, at, '>') orelse return;
+        const name = try p.gpa.dupe(u8, pyStrip(pyStrip(body[at + open.len .. name_end], .left), .right));
+        var args: std.ArrayList(u8) = .empty;
+        try args.append(p.gpa, '{');
+        var rest = body[name_end + 1 ..];
+        const param = "<parameter=";
+        while (std.mem.indexOf(u8, rest, param)) |start| {
+            const key_end = std.mem.indexOfScalarPos(u8, rest, start, '>') orelse break;
+            const key = pyStrip(pyStrip(rest[start + param.len .. key_end], .left), .right);
+            const end = std.mem.indexOfPos(u8, rest, key_end, "</parameter>") orelse rest.len;
+            // The format's own newlines around the value are not the value's.
+            var value = rest[key_end + 1 .. end];
+            if (std.mem.startsWith(u8, value, "\n")) value = value[1..];
+            if (std.mem.endsWith(u8, value, "\n")) value = value[0 .. value.len - 1];
+            if (args.items.len > 1) try args.append(p.gpa, ',');
+            try pyDumps(p.gpa, &args, .{ .string = key });
+            try args.append(p.gpa, ':');
+            const ty = p.declared(name, key) orelse "";
+            const truth: ?bool = if (std.ascii.eqlIgnoreCase(value, "true")) true else if (std.ascii.eqlIgnoreCase(value, "false")) false else null;
+            if (std.mem.eql(u8, ty, "boolean") and truth != null) {
+                try args.appendSlice(p.gpa, if (truth.?) "true" else "false");
+            } else if (!std.mem.eql(u8, ty, "string") and (std.json.validate(p.gpa, value) catch false)) {
+                try args.appendSlice(p.gpa, value);
+            } else try pyDumps(p.gpa, &args, .{ .string = value });
+            rest = rest[@min(end + "</parameter>".len, rest.len)..];
+        }
+        try args.append(p.gpa, '}');
+        try p.calls.append(p.gpa, .{ .name = name, .arguments = args.items });
+    }
+
+    /// The JSON type tool `name` declares for parameter `key`: of several, "string" if it is one, else the first.
+    fn declared(p: *const Parser, name: []const u8, key: []const u8) ?[]const u8 {
+        for (p.tools) |t| {
+            const f = if (field(t, "function")) |fv| (if (fv == .object) fv else t) else t;
+            if (!std.mem.eql(u8, str(field(f, "name")) orelse "", name)) continue;
+            const props = field(field(f, "parameters") orelse return null, "properties") orelse return null;
+            const ty = field(field(props, key) orelse return null, "type") orelse return null;
+            if (ty != .array) return str(ty);
+            for (ty.array.items) |item| {
+                if (std.mem.eql(u8, str(item) orelse "", "string")) return "string";
+            }
+            return if (ty.array.items.len > 0) str(ty.array.items[0]) else null;
+        }
+        return null;
+    }
+};
+
+/// How many leading bytes of `s` hold whole UTF-8 characters: all but a trailing incomplete sequence, which the
+/// next token may complete.
+fn utf8Ready(s: []const u8) usize {
+    var back: usize = 0;
+    while (back < 3 and back < s.len) : (back += 1) {
+        const ch = s[s.len - 1 - back];
+        if (ch & 0xC0 == 0x80) continue; // a continuation byte: its lead is further back
+        const need = std.unicode.utf8ByteSequenceLength(ch) catch return s.len;
+        return if (need > back + 1) s.len - 1 - back else s.len;
+    }
+    return s.len;
+}
+
+const Role = enum { system, user, assistant, tool };
+
+fn roleOf(m: Value) ?Role {
+    const s = str(field(m, "role")) orelse return null;
+    if (std.mem.eql(u8, s, "developer")) return .system;
+    return std.meta.stringToEnum(Role, s);
+}
+
+fn field(v: Value, key: []const u8) ?Value {
+    return if (v == .object) v.object.get(key) else null;
+}
+
+fn str(v: ?Value) ?[]const u8 {
+    const x = v orelse return null;
+    return if (x == .string) x.string else null;
+}
+
+/// `reasoning_content` as the think block's inner text: a string, or parts whose text is concatenated.
+fn reasoningText(a: std.mem.Allocator, v: ?Value) Error![]const u8 {
+    const x = v orelse return "";
+    switch (x) {
+        .null => return "",
+        .string => |s| return s,
+        .array => |parts| {
+            var out: std.ArrayList(u8) = .empty;
+            for (parts.items) |p| {
+                if (str(p)) |s| try out.appendSlice(a, s) else if (p == .object and (field(p, "type") == null or std.mem.eql(u8, str(field(p, "type")) orelse "", "text")))
+                    try out.appendSlice(a, str(field(p, "text")) orelse "")
+                else
+                    try pyDumps(a, &out, p);
+            }
+            return out.items;
+        },
+        else => {
+            var out: std.ArrayList(u8) = .empty;
+            try pyDumps(a, &out, x);
+            return out.items;
+        },
+    }
+}
+
+const Pair = struct { key: []const u8, value: Value };
+
+/// A tool call's arguments as ordered (key, value) pairs: a JSON string (OpenAI), an object, or a list of objects.
+fn argumentPairs(a: std.mem.Allocator, v: ?Value) Error![]const Pair {
+    var args = v orelse return &.{};
+    if (args == .null) return &.{};
+    if (args == .string) {
+        const s = pyStrip(pyStrip(args.string, .left), .right);
+        if (s.len == 0) return &.{};
+        args = std.json.parseFromSliceLeaky(Value, a, s, .{}) catch return error.BadToolArguments;
+    }
+    var pairs: std.ArrayList(Pair) = .empty;
+    switch (args) {
+        .object => |o| for (o.keys(), o.values()) |k, val| try pairs.append(a, .{ .key = k, .value = val }),
+        .array => |items| for (items.items) |item| {
+            if (item != .object) return error.BadToolArguments;
+            for (item.object.keys(), item.object.values()) |k, val| try pairs.append(a, .{ .key = k, .value = val });
+        },
+        else => return error.BadToolArguments,
+    }
+    return pairs.items;
+}
+
+/// A string verbatim, anything else as Python's json.dumps writes it.
+fn asText(a: std.mem.Allocator, out: *std.ArrayList(u8), v: Value) Error!void {
+    if (v == .string) return out.appendSlice(a, v.string);
+    try pyDumps(a, out, v);
+}
+
+/// Python's `json.dumps(v, ensure_ascii=False)`: ", " and ": " separators, keys in input order.
+pub fn pyDumps(a: std.mem.Allocator, out: *std.ArrayList(u8), v: Value) std.mem.Allocator.Error!void {
+    switch (v) {
+        .null => try out.appendSlice(a, "null"),
+        .bool => |b| try out.appendSlice(a, if (b) "true" else "false"),
+        .integer => |i| try out.print(a, "{d}", .{i}),
+        .number_string => |s| try out.appendSlice(a, s),
+        .float => |f| try pyFloat(a, out, f),
+        .string => |s| {
+            try out.append(a, '"');
+            for (s) |c| switch (c) {
+                '"' => try out.appendSlice(a, "\\\""),
+                '\\' => try out.appendSlice(a, "\\\\"),
+                '\n' => try out.appendSlice(a, "\\n"),
+                '\r' => try out.appendSlice(a, "\\r"),
+                '\t' => try out.appendSlice(a, "\\t"),
+                0x08 => try out.appendSlice(a, "\\b"),
+                0x0C => try out.appendSlice(a, "\\f"),
+                else => if (c < 0x20) try out.print(a, "\\u{x:0>4}", .{c}) else try out.append(a, c),
+            };
+            try out.append(a, '"');
+        },
+        .array => |items| {
+            try out.append(a, '[');
+            for (items.items, 0..) |item, i| {
+                if (i > 0) try out.appendSlice(a, ", ");
+                try pyDumps(a, out, item);
+            }
+            try out.append(a, ']');
+        },
+        .object => |o| {
+            try out.append(a, '{');
+            for (o.keys(), o.values(), 0..) |k, val, i| {
+                if (i > 0) try out.appendSlice(a, ", ");
+                try pyDumps(a, out, .{ .string = k });
+                try out.appendSlice(a, ": ");
+                try pyDumps(a, out, val);
+            }
+            try out.append(a, '}');
+        },
+    }
+}
+
+/// Python's float repr: the shortest digits that round-trip, fixed notation for exponents in [-4, 16).
+fn pyFloat(a: std.mem.Allocator, out: *std.ArrayList(u8), f: f64) std.mem.Allocator.Error!void {
+    var buf: [64]u8 = undefined;
+    const sci = std.fmt.bufPrint(&buf, "{e}", .{@abs(f)}) catch unreachable; // d[.ddd]e[-]x
+    const e_at = std.mem.indexOfScalar(u8, sci, 'e').?;
+    const exp = std.fmt.parseInt(i32, sci[e_at + 1 ..], 10) catch unreachable;
+    var digits: [32]u8 = undefined;
+    var n: usize = 0;
+    for (sci[0..e_at]) |c| if (c != '.') {
+        digits[n] = c;
+        n += 1;
+    };
+    if (std.math.signbit(f)) try out.append(a, '-');
+    if (exp < -4 or exp >= 16) {
+        try out.append(a, digits[0]);
+        if (n > 1) {
+            try out.append(a, '.');
+            try out.appendSlice(a, digits[1..n]);
+        }
+        try out.print(a, "e{c}{d:0>2}", .{ @as(u8, if (exp < 0) '-' else '+'), @abs(exp) });
+    } else if (exp < 0) {
+        try out.appendSlice(a, "0.");
+        try out.appendNTimes(a, '0', @intCast(-exp - 1));
+        try out.appendSlice(a, digits[0..n]);
+    } else {
+        const int_digits: usize = @intCast(exp + 1);
+        for (0..int_digits) |i| try out.append(a, if (i < n) digits[i] else '0');
+        try out.append(a, '.');
+        if (n > int_digits) try out.appendSlice(a, digits[int_digits..n]) else try out.append(a, '0');
+    }
+}
+
+/// Python's str.strip on one side: the characters `str.isspace` accepts.
+fn pyStrip(s: []const u8, side: enum { left, right }) []const u8 {
+    var lo: usize = 0;
+    var hi: usize = s.len;
+    if (side == .left) {
+        while (lo < hi) {
+            const n = std.unicode.utf8ByteSequenceLength(s[lo]) catch break;
+            if (lo + n > hi or !pySpace(std.unicode.utf8Decode(s[lo..][0..n]) catch break)) break;
+            lo += n;
+        }
+    } else while (hi > lo) {
+        var at = hi - 1;
+        while (at > lo and s[at] & 0xC0 == 0x80) at -= 1;
+        const n = std.unicode.utf8ByteSequenceLength(s[at]) catch break;
+        if (at + n != hi or !pySpace(std.unicode.utf8Decode(s[at..hi]) catch break)) break;
+        hi = at;
+    }
+    return s[lo..hi];
+}
+
+fn pySpace(cp: u21) bool {
+    return switch (cp) {
+        0x09...0x0D, 0x1C...0x20, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
+        else => false,
+    };
+}
+
+/// Each run of consecutive tool messages in the order of the preceding assistant's tool_calls, matched by
+/// `tool_call_id`; a run with a missing or unknown id keeps its input order.
+fn reorderToolResults(a: std.mem.Allocator, messages: []const Value) Error![]const Value {
+    const out = try a.dupe(Value, messages);
+    var calls: ?Value = null;
+    var i: usize = 0;
+    while (i < out.len) {
+        const role = roleOf(out[i]) orelse return error.BadMessage;
+        if (role == .assistant) calls = field(out[i], "tool_calls");
+        if (role != .tool) {
+            i += 1;
+            continue;
+        }
+        var end = i;
+        while (end < out.len and (roleOf(out[end]) orelse return error.BadMessage) == .tool) end += 1;
+        const run = out[i..end];
+        const pos = try a.alloc(usize, run.len);
+        var resolved = true;
+        for (run, pos) |m, *p| p.* = callPosition(calls, field(m, "tool_call_id") orelse field(m, "id")) orelse {
+            resolved = false;
+            break;
+        };
+        // A stable insertion sort by call position: runs are a handful of messages.
+        if (resolved) for (1..run.len) |j| {
+            var k = j;
+            while (k > 0 and pos[k - 1] > pos[k]) : (k -= 1) {
+                std.mem.swap(usize, &pos[k - 1], &pos[k]);
+                std.mem.swap(Value, &run[k - 1], &run[k]);
+            }
+        };
+        i = end;
+    }
+    return out;
+}
+
+/// Position of the first call whose id is `id` in an assistant's tool_calls.
+fn callPosition(calls: ?Value, id: ?Value) ?usize {
+    const want = str(id) orelse return null;
+    const list = calls orelse return null;
+    if (list != .array) return null;
+    for (list.array.items, 0..) |tc, i| if (str(field(tc, "id"))) |have| {
+        if (std.mem.eql(u8, have, want)) return i;
+    };
+    return null;
+}

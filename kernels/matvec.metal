@@ -1,0 +1,75 @@
+// out[M, N] = act(x[M, K] w^T) straight off the blocks: the row family's linear. Macros: TY, K, N, M, RPT, COLS
+// (matvec.h), XS, and
+//   OS     floats between rows of out (default N: they may sit in wider rows)
+//   ACT    0 nothing; 1 the hyper-connection's low-rank output: silu(v / HC) on rows below LOW, the stream
+//          injection weights 2 sigmoid(v / HC) on the rest; 2 SwiGLU's second half: silu(gate) * v with `gate` the
+//          same rows of another projection; 3 (picks only) times the pick's routing weight
+//   PICKS  0: one weight, M activation rows through one decode of it. Else the bank of an MoE: instance z is pick
+//          z % PICKS of token z / PICKS, its weight rows start at expert pick[z].id; XDIV says how many picks share
+//          an activation row (PICKS: the token's row; 1: a row per pick).
+//   PAIR   w is a SwiGLU's gate and `up` its other half, of one type and shape: out = silu(x w^T) * (x up^T), a
+//          simdgroup's rows the two's by turns. ACT 0.
+#include "quant.h"
+#include "model.h"
+
+struct Pick {
+    uint id;
+    float weight;
+};
+
+#ifndef OS
+#define OS N
+#endif
+
+#if PICKS
+#define MV_ROWS 1
+#define MV_BANK (size_t(pick[z].id) * N * ROWB)
+#define MV_X (x + size_t(z / XDIV) * XS)
+#else
+#define MV_ROWS M
+#define MV_BANK 0
+#define MV_X x
+#endif
+#define MV_W (w + MV_BANK)
+#if PAIR
+#define MV_ROW(j) ((mv_first + (j)) / 2)
+#define MV_WEIGHT(j) ((j) & 1 ? mv_up : mv_w)
+#endif
+
+kernel void matvec(const device uint8_t *w [[buffer(0)]], const device float *x [[buffer(1)]],
+                   device float *out [[buffer(2)]],
+#if PAIR
+                   const device uint8_t *up [[buffer(3)]],
+#elif ACT == 2
+                   const device float *gate [[buffer(3)]],
+#endif
+#if PICKS
+                   const device Pick *pick [[buffer(4)]],
+#endif
+                   GG_ARGS) {
+    GG_STAGE
+    const uint z = threadgroup_position_in_grid.z;
+#if PAIR
+    const device uint8_t *mv_up = up + MV_BANK;
+#endif
+#include "matvec.h"
+    if (lid != 0) return;
+    for (uint r = 0; r < RPT; r += 1 + PAIR) {
+        const uint row = MV_ROW(r);
+        if (row >= N) break;
+        for (uint m = 0; m < MV_ROWS; m++) {
+            const size_t at = size_t(z * MV_ROWS + m) * OS + row;
+            float v = sum[r][m];
+#if PAIR
+            v = silu(v) * sum[r + 1][m];
+#elif ACT == 1
+            v = row < LOW ? silu(v / HC) : 2.0f * sigmoid(v / HC);
+#elif ACT == 2
+            v *= silu(gate[at]);
+#elif ACT == 3
+            v *= pick[z].weight;
+#endif
+            out[at] = v;
+        }
+    }
+}

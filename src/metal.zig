@@ -1,0 +1,300 @@
+//! Metal through `objc_msgSend`: device, buffers, runtime-compiled kernels, compute dispatch. Nothing else of Metal
+//! is wrapped. Objects are retained `id`s; transient ones live in an autorelease pool the caller opens (`Pool`).
+const std = @import("std");
+const os = @import("os.zig");
+
+pub const Id = ?*opaque {};
+const Sel = ?*opaque {};
+
+extern "objc" fn objc_getClass(name: [*:0]const u8) Id;
+extern "objc" fn sel_registerName(name: [*:0]const u8) Sel;
+extern "objc" fn objc_msgSend() void;
+extern "objc" fn objc_autoreleasePoolPush() ?*anyopaque;
+extern "objc" fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
+extern "Metal" fn MTLCreateSystemDefaultDevice() Id;
+
+/// `[target sel:args...]` returning `R`.
+pub fn msg(comptime R: type, target: Id, sel: [*:0]const u8, args: anytype) R {
+    const A = @TypeOf(args);
+    const t = @typeInfo(A).@"struct".field_types;
+    const F = switch (t.len) {
+        0 => *const fn (Id, Sel) callconv(.c) R,
+        1 => *const fn (Id, Sel, t[0]) callconv(.c) R,
+        2 => *const fn (Id, Sel, t[0], t[1]) callconv(.c) R,
+        3 => *const fn (Id, Sel, t[0], t[1], t[2]) callconv(.c) R,
+        4 => *const fn (Id, Sel, t[0], t[1], t[2], t[3]) callconv(.c) R,
+        5 => *const fn (Id, Sel, t[0], t[1], t[2], t[3], t[4]) callconv(.c) R,
+        else => @compileError("msg: too many arguments"),
+    };
+    const fp: F = @ptrCast(&objc_msgSend);
+    return @call(.auto, fp, .{ target, sel_registerName(sel) } ++ args);
+}
+
+pub fn retain(o: Id) Id {
+    return msg(Id, o, "retain", .{});
+}
+
+pub fn release(o: Id) void {
+    msg(void, o, "release", .{});
+}
+
+pub const Pool = struct {
+    p: ?*anyopaque,
+    pub fn open() Pool {
+        return .{ .p = objc_autoreleasePoolPush() };
+    }
+    pub fn close(self: Pool) void {
+        objc_autoreleasePoolPop(self.p);
+    }
+};
+
+/// An autoreleased NSString copy of `s`.
+pub fn nsString(s: []const u8) Id {
+    const alloc = msg(Id, objc_getClass("NSString"), "alloc", .{});
+    const str = msg(Id, alloc, "initWithBytes:length:encoding:", .{ s.ptr, s.len, @as(usize, 4) });
+    return msg(Id, str, "autorelease", .{});
+}
+
+pub fn utf8(ns: Id) []const u8 {
+    if (ns == null) return "";
+    return std.mem.span(msg([*:0]const u8, ns, "UTF8String", .{}));
+}
+
+fn nsNumber(v: i64) Id {
+    return msg(Id, objc_getClass("NSNumber"), "numberWithLongLong:", .{v});
+}
+
+pub const Size = extern struct { w: usize, h: usize, d: usize };
+
+pub const Macro = struct { name: []const u8, value: i64 };
+
+/// Every buffer of the process, kept resident (macOS 15 on, else null). The system otherwise lets go of a buffer's
+/// memory a second or two after its last use, and the next forward waits a third of a second to get the weights'
+/// back. It lets go after GPU idle despite the standing request, so a thread asks again every second, as MLX's
+/// does (mlx/backend/metal/resident.cpp).
+var resident: Id = null;
+var resident_lock: os.Mutex = .{};
+
+fn stayResident() void {
+    while (true) {
+        _ = std.c.nanosleep(&.{ .sec = 1, .nsec = 0 }, null);
+        resident_lock.lock();
+        defer resident_lock.unlock();
+        msg(void, resident, "requestResidency", .{});
+    }
+}
+
+pub const Device = struct {
+    dev: Id,
+    queue: Id,
+
+    pub fn init() !Device {
+        const dev = MTLCreateSystemDefaultDevice() orelse return error.NoMetalDevice;
+        const queue = msg(Id, dev, "newCommandQueue", .{}) orelse return error.NoMetalDevice;
+        if (resident == null) if (objc_getClass("MTLResidencySetDescriptor")) |class| {
+            const desc = msg(Id, msg(Id, class, "alloc", .{}), "init", .{});
+            defer release(desc);
+            var err: Id = null;
+            resident = msg(Id, dev, "newResidencySetWithDescriptor:error:", .{ desc, &err });
+            if (resident != null) {
+                msg(void, resident, "requestResidency", .{});
+                msg(void, queue, "addResidencySet:", .{resident});
+                (try std.Thread.spawn(.{}, stayResident, .{})).detach();
+            }
+        };
+        return .{ .dev = dev, .queue = queue };
+    }
+
+    pub fn name(self: Device) []const u8 {
+        return utf8(msg(Id, self.dev, "name", .{}));
+    }
+
+    /// The GPU family, `applegpu_g17s` on an M5 Ultra.
+    pub fn architecture(self: Device) []const u8 {
+        return utf8(msg(Id, msg(Id, self.dev, "architecture", .{}), "name", .{}));
+    }
+
+    /// Whether the GPU has the matrix units the chunk family's kernels run on: generation 17 (M5) on.
+    pub fn matrixUnits(self: Device) bool {
+        const arch = self.architecture();
+        const at = (std.mem.indexOf(u8, arch, "gpu_g") orelse return false) + 5;
+        var end = at;
+        while (end < arch.len and std.ascii.isDigit(arch[end])) end += 1;
+        return (std.fmt.parseInt(usize, arch[at..end], 10) catch 0) >= 17;
+    }
+
+    pub fn maxBufferLength(self: Device) usize {
+        return msg(usize, self.dev, "maxBufferLength", .{});
+    }
+
+    pub fn recommendedMaxWorkingSetSize(self: Device) u64 {
+        return msg(u64, self.dev, "recommendedMaxWorkingSetSize", .{});
+    }
+
+    pub fn currentAllocatedSize(self: Device) usize {
+        return msg(usize, self.dev, "currentAllocatedSize", .{});
+    }
+
+    /// Zero-filled shared-storage buffer.
+    pub fn buffer(self: Device, len: usize) !Buffer {
+        const b = msg(Id, self.dev, "newBufferWithLength:options:", .{ len, @as(usize, 0) }) orelse return error.OutOfMemory;
+        return keep(b);
+    }
+
+    /// A buffer over caller memory (page-aligned address and length), which must outlive it.
+    pub fn bufferNoCopy(self: Device, bytes: []align(std.heap.page_size_min) const u8) !Buffer {
+        const b = msg(Id, self.dev, "newBufferWithBytesNoCopy:length:options:deallocator:", .{ bytes.ptr, bytes.len, @as(usize, 0), @as(Id, null) }) orelse return error.NoCopyBufferFailed;
+        return keep(b);
+    }
+
+    fn keep(b: Id) Buffer {
+        if (resident) |set| {
+            resident_lock.lock();
+            defer resident_lock.unlock();
+            msg(void, set, "addAllocation:", .{b});
+            msg(void, set, "commit", .{});
+        }
+        return .{ .id = b };
+    }
+
+    /// Compiles `source` with integer preprocessor macros. `diag` receives the compiler's message on failure.
+    pub fn library(self: Device, source: []const u8, macros: []const Macro, diag: ?*[]const u8) !Id {
+        const opts = msg(Id, msg(Id, objc_getClass("MTLCompileOptions"), "alloc", .{}), "init", .{});
+        defer release(opts);
+        const dict = msg(Id, objc_getClass("NSMutableDictionary"), "dictionary", .{});
+        for (macros) |m| msg(void, dict, "setObject:forKey:", .{ nsNumber(m.value), nsString(m.name) });
+        msg(void, opts, "setPreprocessorMacros:", .{dict});
+        msg(void, opts, "setLanguageVersion:", .{@as(usize, 4 << 16)}); // MTLLanguageVersion4_0: tensor ops
+        msg(void, opts, "setMathMode:", .{@as(isize, 0)}); // MTLMathModeSafe: no reassociation, NaN/inf honoured
+        var err: Id = null;
+        const lib = msg(Id, self.dev, "newLibraryWithSource:options:error:", .{ nsString(source), opts, &err });
+        if (lib == null) {
+            if (diag) |d| d.* = utf8(msg(Id, err, "localizedDescription", .{}));
+            return error.KernelCompileFailed;
+        }
+        return lib;
+    }
+
+    pub fn pipeline(self: Device, lib: Id, function: []const u8) !Pipeline {
+        const func = msg(Id, lib, "newFunctionWithName:", .{nsString(function)}) orelse return error.KernelFunctionMissing;
+        defer release(func);
+        var err: Id = null;
+        const p = msg(Id, self.dev, "newComputePipelineStateWithFunction:error:", .{ func, &err }) orelse {
+            std.debug.print("pipeline {s}: {s}\n", .{ function, utf8(msg(Id, err, "localizedDescription", .{})) });
+            return error.PipelineFailed;
+        };
+        return .{ .id = p };
+    }
+
+    /// `len` bytes of `to` at `to_at` = those of `from` at `from_at` (elsewhere, if in one buffer), on the GPU: tens
+    /// of megabytes that never pass through the CPU.
+    pub fn copy(self: Device, to: Buffer, to_at: usize, from: Buffer, from_at: usize, len: usize) void {
+        self.blit("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:", .{ from.id, from_at, to.id, to_at, len });
+    }
+
+    /// The first `len` bytes of b = 0, on the GPU.
+    pub fn zero(self: Device, b: Buffer, len: usize) void {
+        self.blit("fillBuffer:range:value:", .{ b.id, @as(usize, 0), len, @as(u8, 0) });
+    }
+
+    /// One blit, waited for.
+    fn blit(self: Device, sel: [*:0]const u8, args: anytype) void {
+        const pool = Pool.open();
+        defer pool.close();
+        const cb = msg(Id, self.queue, "commandBuffer", .{});
+        const enc = msg(Id, cb, "blitCommandEncoder", .{});
+        msg(void, enc, sel, args);
+        msg(void, enc, "endEncoding", .{});
+        msg(void, cb, "commit", .{});
+        msg(void, cb, "waitUntilCompleted", .{});
+    }
+
+    pub fn commands(self: Device) Commands {
+        const cb = msg(Id, self.queue, "commandBuffer", .{});
+        return .{ .cb = cb, .enc = msg(Id, cb, "computeCommandEncoder", .{}) };
+    }
+};
+
+pub const Buffer = struct {
+    id: Id,
+
+    pub fn len(self: Buffer) usize {
+        return msg(usize, self.id, "length", .{});
+    }
+
+    pub fn bytes(self: Buffer) []u8 {
+        return msg([*]u8, self.id, "contents", .{})[0..self.len()];
+    }
+
+    pub fn as(self: Buffer, comptime T: type) []T {
+        const b = self.bytes();
+        return @as([*]T, @ptrCast(@alignCast(b.ptr)))[0 .. b.len / @sizeOf(T)];
+    }
+
+    pub fn deinit(self: Buffer) void {
+        if (resident) |set| {
+            resident_lock.lock();
+            defer resident_lock.unlock();
+            msg(void, set, "removeAllocation:", .{self.id});
+            msg(void, set, "commit", .{});
+        }
+        release(self.id);
+    }
+};
+
+pub const Pipeline = struct {
+    id: Id,
+
+    pub fn maxThreads(self: Pipeline) usize {
+        return msg(usize, self.id, "maxTotalThreadsPerThreadgroup", .{});
+    }
+};
+
+/// One command buffer with one compute encoder: encode dispatches, then `commit` (and `wait`).
+pub const Commands = struct {
+    cb: Id,
+    enc: Id,
+
+    pub fn setPipeline(self: Commands, p: Pipeline) void {
+        msg(void, self.enc, "setComputePipelineState:", .{p.id});
+    }
+
+    pub fn setBuffer(self: Commands, b: Buffer, offset: usize, index: usize) void {
+        msg(void, self.enc, "setBuffer:offset:atIndex:", .{ b.id, offset, index });
+    }
+
+    pub fn setBytes(self: Commands, bytes: []const u8, index: usize) void {
+        msg(void, self.enc, "setBytes:length:atIndex:", .{ bytes.ptr, bytes.len, index });
+    }
+
+    /// `groups` threadgroups of `group` threads each, per axis.
+    pub fn dispatch(self: Commands, groups: [3]usize, group: [3]usize) void {
+        msg(void, self.enc, "dispatchThreadgroups:threadsPerThreadgroup:", .{
+            Size{ .w = groups[0], .h = groups[1], .d = groups[2] },
+            Size{ .w = group[0], .h = group[1], .d = group[2] },
+        });
+    }
+
+    pub fn launch(self: Commands, l: anytype) void {
+        self.setPipeline(l.pipeline);
+        self.dispatch(l.groups, l.group);
+    }
+
+    pub fn commit(self: Commands) void {
+        msg(void, self.enc, "endEncoding", .{});
+        msg(void, self.cb, "commit", .{});
+    }
+
+    pub fn wait(self: Commands) !void {
+        msg(void, self.cb, "waitUntilCompleted", .{});
+        if (msg(usize, self.cb, "status", .{}) != 4) { // MTLCommandBufferStatusCompleted
+            std.debug.print("command buffer: {s}\n", .{utf8(msg(Id, msg(Id, self.cb, "error", .{}), "localizedDescription", .{}))});
+            return error.GpuCommandFailed;
+        }
+    }
+
+    /// Seconds the GPU spent on this command buffer, valid after `wait`.
+    pub fn gpuSeconds(self: Commands) f64 {
+        return msg(f64, self.cb, "GPUEndTime", .{}) - msg(f64, self.cb, "GPUStartTime", .{});
+    }
+};

@@ -1,0 +1,283 @@
+//! The Qwen4 tokenizer as the release defines it (tokenization_qwen4.py): tiktoken BPE over the GGUF vocabulary,
+//! token id = merge rank, behind the `qwen4` pre-tokenizer split. Control tokens are recognized only where the
+//! caller allows (`encode(.., allow_special)`), so message text can never inject one.
+const std = @import("std");
+const gguf = @import("gguf.zig");
+const uni = @import("unicode_tables.zig");
+
+pub const Tokenizer = struct {
+    /// Every token's raw bytes (a control token's are its text).
+    tokens: [][]const u8,
+    /// Ordinary token bytes -> id, which is also its BPE rank.
+    ranks: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Control token text -> id. Every one reads `<...>` with no inner `>` (checked at load).
+    specials: std.StringHashMapUnmanaged(u32) = .empty,
+
+    /// `a` must outlive the tokenizer (an arena: nothing is freed piecemeal).
+    pub fn init(a: std.mem.Allocator, f: *const gguf.File) !Tokenizer {
+        const model = f.getString("tokenizer.ggml.model") orelse return error.MissingTokenizer;
+        const pre = f.getString("tokenizer.ggml.pre") orelse "";
+        if (!std.mem.eql(u8, model, "gpt2") or !std.mem.eql(u8, pre, "qwen4")) return error.UnsupportedTokenizer;
+        const toks = f.getArray("tokenizer.ggml.tokens") orelse return error.MissingTokenizer;
+        const types = f.getArray("tokenizer.ggml.token_type") orelse return error.MissingTokenizer;
+        if (types.len != toks.len) return error.MissingTokenizer;
+
+        var t = Tokenizer{ .tokens = try a.alloc([]const u8, toks.len) };
+        try t.ranks.ensureTotalCapacity(a, @intCast(toks.len));
+        var it = toks.strings();
+        var id: u32 = 0;
+        while (it.next()) |text| : (id += 1) {
+            if (types.int(id) == 1) { // normal: GPT-2's printable spelling of the bytes
+                const raw = try a.alloc(u8, text.len);
+                var n: usize = 0;
+                var i: usize = 0;
+                while (i < text.len) {
+                    const len = std.unicode.utf8ByteSequenceLength(text[i]) catch return error.BadToken;
+                    raw[n] = unescapeByte(std.unicode.utf8Decode(text[i..][0..len]) catch return error.BadToken) orelse return error.BadToken;
+                    n += 1;
+                    i += len;
+                }
+                t.tokens[id] = raw[0..n];
+                t.ranks.putAssumeCapacity(raw[0..n], id);
+            } else {
+                t.tokens[id] = text;
+                if (types.int(id) != 3) continue; // control tokens only; unused pad slots never match
+                if (text.len < 2 or text[0] != '<' or std.mem.indexOfScalar(u8, text, '>') != text.len - 1) return error.BadToken;
+                try t.specials.put(a, text, id);
+            }
+        }
+        return t;
+    }
+
+    /// GPT-2's bytes_to_unicode, inverted: printable Latin-1 stands for itself, the other 68 bytes for U+0100...
+    fn unescapeByte(cp: u21) ?u8 {
+        if (cp < 256) return if (printable(@intCast(cp))) @intCast(cp) else null;
+        var n: u21 = 256;
+        for (0..256) |b| {
+            if (printable(@intCast(b))) continue;
+            if (n == cp) return @intCast(b);
+            n += 1;
+        }
+        return null;
+    }
+
+    fn printable(b: u8) bool {
+        return (b >= '!' and b <= '~') or (b >= 0xA1 and b <= 0xAC) or b >= 0xAE;
+    }
+
+    pub fn special(self: *const Tokenizer, text: []const u8) !u32 {
+        return self.specials.get(text) orelse error.MissingControlToken;
+    }
+
+    /// Appends the ids of `text`. With `allow_special`, control-token strings in it become their ids.
+    pub fn encode(self: *const Tokenizer, gpa: std.mem.Allocator, text: []const u8, allow_special: bool, out: *std.ArrayList(u32)) !void {
+        if (!allow_special) return self.encodeOrdinary(gpa, text, out);
+        var start: usize = 0;
+        var i: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, text, i, '<')) |lt| {
+            const gt = std.mem.indexOfScalarPos(u8, text, lt, '>') orelse break;
+            if (self.specials.get(text[lt .. gt + 1])) |id| {
+                try self.encodeOrdinary(gpa, text[start..lt], out);
+                try out.append(gpa, id);
+                start = gt + 1;
+                i = start;
+            } else i = lt + 1;
+        }
+        try self.encodeOrdinary(gpa, text[start..], out);
+    }
+
+    fn encodeOrdinary(self: *const Tokenizer, gpa: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u32)) !void {
+        var pos: usize = 0;
+        while (pos < text.len) {
+            const end = pieceEnd(text, pos);
+            try self.bpe(gpa, text[pos..end], out);
+            pos = end;
+        }
+    }
+
+    /// tiktoken's byte_pair_encode: merge the adjacent pair of lowest rank (leftmost on ties) until none is a token.
+    fn bpe(self: *const Tokenizer, gpa: std.mem.Allocator, piece: []const u8, out: *std.ArrayList(u32)) !void {
+        if (self.ranks.get(piece)) |id| return out.append(gpa, id);
+        if (piece.len >= 128) return self.bpeLong(gpa, piece, out);
+        // Part i is piece[parts[i].start..parts[i + 1].start]; `rank` is that of the pair (i, i + 1).
+        const Part = struct { start: u32, rank: u32 };
+        var parts: [129]Part = undefined;
+        var n = piece.len;
+        for (parts[0 .. n + 1], 0..) |*part, i| part.* = .{ .start = @intCast(i), .rank = if (i + 2 <= n) self.ranks.get(piece[i .. i + 2]) orelse none else none };
+        while (true) {
+            var at: usize = 0;
+            for (parts[0..n], 0..) |part, i| {
+                if (part.rank < parts[at].rank) at = i;
+            }
+            if (parts[at].rank == none) break;
+            std.mem.copyForwards(Part, parts[at + 1 .. n], parts[at + 2 .. n + 1]);
+            n -= 1;
+            parts[at].rank = if (at + 2 <= n) self.ranks.get(piece[parts[at].start..parts[at + 2].start]) orelse none else none;
+            if (at > 0) parts[at - 1].rank = self.ranks.get(piece[parts[at - 1].start..parts[at + 1].start]) orelse none;
+        }
+        for (0..n) |i| try out.append(gpa, self.ranks.get(piece[parts[i].start..parts[i + 1].start]) orelse return error.UnknownByte);
+    }
+
+    const none = std.math.maxInt(u32);
+
+    /// The same merges for a long piece (a page of one repeated character would cost the scan above a quadratic
+    /// pass): candidate pairs in a heap by (rank, position), stale ones skipped as they surface.
+    fn bpeLong(self: *const Tokenizer, gpa: std.mem.Allocator, piece: []const u8, out: *std.ArrayList(u32)) !void {
+        // A pair is the parts [start, mid) and [mid, end); a part is named by its first byte, `next[start]` its end.
+        const Pair = struct {
+            rank: u32,
+            start: u32,
+            mid: u32,
+            end: u32,
+            fn order(_: void, a: @This(), b: @This()) std.math.Order {
+                return if (a.rank != b.rank) std.math.order(a.rank, b.rank) else std.math.order(a.start, b.start);
+            }
+        };
+        const n: u32 = @intCast(piece.len);
+        const next = try gpa.alloc(u32, 2 * piece.len + 1);
+        defer gpa.free(next);
+        const prev = next[piece.len + 1 ..];
+        for (0..n) |i| {
+            next[i] = @intCast(i + 1);
+            prev[i] = @intCast(if (i == 0) n else i - 1); // n: no part before the first
+        }
+        next[n] = n;
+        var heap: std.PriorityQueue(Pair, void, Pair.order) = .initContext({});
+        defer heap.deinit(gpa);
+        for (0..n - 1) |i| if (self.ranks.get(piece[i .. i + 2])) |r| try heap.push(gpa, .{ .rank = r, .start = @intCast(i), .mid = @intCast(i + 1), .end = @intCast(i + 2) });
+        while (heap.pop()) |p| {
+            // Stale unless both parts still stand as recorded (a merged-away part's `next` is 0).
+            if (next[p.start] != p.mid or next[p.mid] != p.end) continue;
+            next[p.start] = p.end;
+            next[p.mid] = 0;
+            if (p.end < n) {
+                prev[p.end] = p.start;
+                if (self.ranks.get(piece[p.start..next[p.end]])) |r| try heap.push(gpa, .{ .rank = r, .start = p.start, .mid = p.end, .end = next[p.end] });
+            }
+            const before = prev[p.start];
+            if (before != n) if (self.ranks.get(piece[before..p.end])) |r| try heap.push(gpa, .{ .rank = r, .start = before, .mid = p.start, .end = p.end });
+        }
+        var at: u32 = 0;
+        while (at < n) : (at = next[at]) try out.append(gpa, self.ranks.get(piece[at..next[at]]) orelse return error.UnknownByte);
+    }
+};
+
+const Class = packed struct { letter: bool = false, mark: bool = false, number: bool = false, space: bool = false };
+
+fn inRanges(comptime ranges: []const [2]u21, cp: u21) bool {
+    var lo: usize = 0;
+    var hi: usize = ranges.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (cp < ranges[mid][0]) hi = mid else if (cp > ranges[mid][1]) lo = mid + 1 else return true;
+    }
+    return false;
+}
+
+const Char = struct { cp: u21, len: usize, class: Class };
+
+/// The codepoint at text[pos] (an invalid byte reads as U+FFFD, one byte long, as tiktoken's lossy decode sees it).
+fn charAt(text: []const u8, pos: usize) ?Char {
+    if (pos >= text.len) return null;
+    var cp: u21 = 0xFFFD;
+    var len: usize = 1;
+    if (std.unicode.utf8ByteSequenceLength(text[pos])) |n| {
+        if (pos + n <= text.len) {
+            if (std.unicode.utf8Decode(text[pos..][0..n])) |c| {
+                cp = c;
+                len = n;
+            } else |_| {}
+        }
+    } else |_| {}
+    if (cp < 0x80) return .{ .cp = cp, .len = 1, .class = ascii_class[cp] };
+    return .{ .cp = cp, .len = len, .class = .{
+        .letter = inRanges(&uni.letter, cp),
+        .mark = inRanges(&uni.mark, cp),
+        .number = inRanges(&uni.number, cp),
+        .space = inRanges(&uni.space, cp),
+    } };
+}
+
+const ascii_class = blk: {
+    var t: [128]Class = undefined;
+    for (&t, 0..) |*c, i| c.* = .{
+        .letter = (i >= 'a' and i <= 'z') or (i >= 'A' and i <= 'Z'),
+        .number = i >= '0' and i <= '9',
+        .space = (i >= 9 and i <= 13) or i == ' ',
+    };
+    break :blk t;
+};
+
+fn isNewline(cp: u21) bool {
+    return cp == '\r' or cp == '\n';
+}
+
+/// Simple case folding of the contraction letters: ASCII, plus the long s that folds to `s`.
+fn lower(cp: u21) u21 {
+    return if (cp >= 'A' and cp <= 'Z') cp + 32 else if (cp == 0x17F) 's' else cp;
+}
+
+/// End of the pre-tokenizer piece starting at `pos`: the first alternative that matches of
+///   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N} | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+///   | \s*[\r\n]+ | \s+(?!\S) | \s+
+fn pieceEnd(text: []const u8, pos: usize) usize {
+    const cur = charAt(text, pos).?;
+    const next = charAt(text, pos + cur.len);
+
+    if (cur.cp == '\'') if (next) |n1| {
+        const c1 = lower(n1.cp);
+        if (c1 == 's' or c1 == 't' or c1 == 'm' or c1 == 'd') return pos + 1 + n1.len;
+        if (charAt(text, pos + 1 + n1.len)) |n2| {
+            const c2 = lower(n2.cp);
+            if ((c1 == 'r' and c2 == 'e') or (c1 == 'v' and c2 == 'e') or (c1 == 'l' and c2 == 'l')) return pos + 1 + n1.len + n2.len;
+        }
+    };
+
+    // An optional prefix that is no newline, letter or number, then letters and marks.
+    var run: ?usize = null;
+    if (cur.class.letter or cur.class.mark) {
+        run = pos + cur.len;
+    } else if (!isNewline(cur.cp) and !cur.class.number) {
+        if (next) |n1| if (n1.class.letter or n1.class.mark) {
+            run = pos + cur.len + n1.len;
+        };
+    }
+    if (run) |r| {
+        var p = r;
+        while (charAt(text, p)) |c| : (p += c.len) if (!(c.class.letter or c.class.mark)) break;
+        return p;
+    }
+
+    if (cur.class.number) return pos + cur.len;
+
+    // An optional space, a run of anything but spaces, letters, marks and numbers, then newlines.
+    {
+        var p = pos;
+        var c: ?Char = cur;
+        if (cur.cp == ' ') {
+            p += 1;
+            c = next;
+        }
+        if (c) |first| if (@as(u4, @bitCast(first.class)) == 0) {
+            while (charAt(text, p)) |ch| : (p += ch.len) if (@as(u4, @bitCast(ch.class)) != 0) break;
+            while (charAt(text, p)) |ch| : (p += ch.len) if (!isNewline(ch.cp)) break;
+            return p;
+        };
+    }
+
+    // A whitespace run: through its last newline; else all but its last character when text follows; else all.
+    std.debug.assert(cur.class.space);
+    var p = pos;
+    var last_newline_end: usize = 0;
+    var last_start = pos;
+    var count: usize = 0;
+    while (charAt(text, p)) |c| : (p += c.len) {
+        if (!c.class.space) break;
+        last_start = p;
+        if (isNewline(c.cp)) last_newline_end = p + c.len;
+        count += 1;
+    }
+    if (last_newline_end != 0) return last_newline_end;
+    if (count > 1 and p < text.len) return last_start;
+    return p;
+}

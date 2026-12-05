@@ -1,0 +1,270 @@
+//! Kernel sources from `kernels/` beside the executable and the pipelines compiled from them. A pipeline is one
+//! `.metal` file specialised by integer macros (TY, K, N, M, ...): constant loop bounds, no per-dispatch shape
+//! buffers. Pipelines are cached by (file, macros).
+const std = @import("std");
+const metal = @import("metal.zig");
+const os = @import("os.zig");
+
+const GgmlType = @import("quants.zig").GgmlType;
+
+pub const Macro = metal.Macro;
+
+/// Up to this many activation rows go through the matvec (decode, MTP verify): one kernel instance decodes each
+/// weight once for all of them. The constants below are mlx-serve's, swept in situ there (sdk/quant/gguf/kernels.zig).
+pub const MATVEC_MAX_ROWS = 8;
+const SIMD_WIDTH = 32;
+const SIMDGROUPS = 2;
+/// Simdgroups a matvec should put in flight before it starts packing rows.
+const MIN_SIMDGROUPS = 512;
+
+/// An MoE bank's picked experts: weight rows a simdgroup owns and simdgroups a threadgroup (mlx-serve's gather).
+const GATHER_RPT = 4;
+const GATHER_SIMDGROUPS = 8;
+
+/// What a matvec does to a dot product before storing it (kernels/matvec.metal ACT). From `bias` on: the vision
+/// tower's, which only `gemm` knows.
+pub const Act = enum(u8) { none, hc, swiglu, weigh, bias, gelu, gelu_erf, bias_add };
+
+/// The chunk family's tile (kernels/gemm.metal): rows by outputs a threadgroup of the matrix units takes, and its
+/// simdgroups. 64 x 64 over 4 measured best on an M5 Ultra (58 T multiply-adds a second; 32 x 32 over 1: 50 T).
+pub const GEMM_ROWS = 64;
+/// Rows of an expert a `moeGather` threadgroup takes: its weights are decoded once per that many.
+pub const MOE_TILE_ROWS = 128;
+const GEMM_COLS = 64;
+const GEMM_SIMDGROUPS = 4;
+
+pub const Mat = struct {
+    ty: GgmlType,
+    k: usize,
+    n: usize,
+    /// Activation rows (tokens).
+    m: usize = 1,
+    /// Floats between activation rows when they sit in wider rows (0: k), and between rows of out (0: n).
+    xs: usize = 0,
+    os: usize = 0,
+    act: Act = .none,
+    /// `.hc`: the stream count and the low rank.
+    hc: usize = 0,
+    low: usize = 0,
+    /// An MoE bank: experts picked per token (n rows each), and whether every pick has its own activation row.
+    picks: usize = 0,
+    own_rows: bool = false,
+    /// A SwiGLU's gate with its other half, a second weight of the same type and shape.
+    pair: bool = false,
+};
+
+/// Whether a K-quant's units, wider than 32 weights, would leave lanes of a simdgroup idle on rows this short:
+/// the kernel then decodes their 32-weight slices. Not by how many rows a simdgroup takes: the slices add up in
+/// another order, and a token's logits must not depend on how many tokens its forward has.
+fn wantsSlices(unit: usize, k: usize) bool {
+    return unit > 32 and k / unit < SIMD_WIDTH;
+}
+
+/// A pipeline and its grid, ready to dispatch.
+pub const Launch = struct { pipeline: metal.Pipeline, groups: [3]usize, group: [3]usize };
+
+/// Weights per decode unit as the matvecs see `ty` (floats come in units of 32).
+pub fn unitElems(ty: GgmlType) usize {
+    return if (ty.isQuantized()) ty.unitElems() else 32;
+}
+
+/// Bytes per row of `k` weights.
+pub fn rowBytes(ty: GgmlType, k: usize) usize {
+    return k / ty.blockElems() * ty.blockBytes();
+}
+
+pub const Kernels = struct {
+    gpa: std.mem.Allocator,
+    dev: metal.Device,
+    dir: []const u8,
+    /// File name -> source with its `#include "..."` lines resolved.
+    sources: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// "file|NAME=v|..." -> pipeline.
+    pipelines: std.StringHashMapUnmanaged(metal.Pipeline) = .empty,
+    lock: os.Mutex = .{},
+
+    pub fn init(gpa: std.mem.Allocator, dev: metal.Device) !Kernels {
+        // MOTE_KERNELS overrides the directory beside the executable (the test binary lives in zig's cache).
+        if (std.c.getenv("MOTE_KERNELS")) |d| return .{ .gpa = gpa, .dev = dev, .dir = std.mem.span(d) };
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = try std.fmt.allocPrint(gpa, "{s}/kernels", .{try os.exeDir(&buf)});
+        return .{ .gpa = gpa, .dev = dev, .dir = dir };
+    }
+
+    /// `file` with every `#include "x"` replaced by x's text (once per file, like `#pragma once`).
+    fn source(self: *Kernels, file: []const u8) ![]const u8 {
+        if (self.sources.get(file)) |s| return s;
+        var text: std.ArrayList(u8) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(self.gpa);
+        try self.inline_(&text, &seen, file);
+        const s = try text.toOwnedSlice(self.gpa);
+        try self.sources.put(self.gpa, try self.gpa.dupe(u8, file), s);
+        return s;
+    }
+
+    fn inline_(self: *Kernels, text: *std.ArrayList(u8), seen: *std.StringHashMapUnmanaged(void), file: []const u8) !void {
+        if ((try seen.getOrPut(self.gpa, file)).found_existing) return;
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const raw = os.readFile(self.gpa, try std.fmt.bufPrint(&pbuf, "{s}/{s}", .{ self.dir, file })) catch |e| {
+            std.debug.print("kernel source {s}/{s}: {s}\n", .{ self.dir, file, @errorName(e) });
+            return e;
+        };
+        // `raw` stays allocated: `seen` keys and nested include names point into it.
+        var lines = std.mem.splitScalar(u8, raw, '\n');
+        while (lines.next()) |line| {
+            const t = std.mem.trim(u8, line, " \t");
+            if (std.mem.startsWith(u8, t, "#include \"")) {
+                const name = t[10 .. std.mem.lastIndexOfScalar(u8, t, '"') orelse return error.BadInclude];
+                try self.inline_(text, seen, name);
+            } else {
+                try text.appendSlice(self.gpa, line);
+                try text.append(self.gpa, '\n');
+            }
+        }
+    }
+
+    /// out[m, n] = act(x[m, k] w^T), or an MoE bank's picked experts (kernels/matvec.metal). Buffers: 0 w, 1 x, 2 out,
+    /// 3 the gate rows (`.swiglu`) or the other weight (`pair`), 4 the picks.
+    pub fn matvec(self: *Kernels, o: Mat) !Launch {
+        std.debug.assert(o.m >= 1 and (o.picks > 0 or o.m <= MATVEC_MAX_ROWS) and o.k % unitElems(o.ty) == 0);
+        // Activation rows one instance multiplies at once: every token's for a plain weight, one pick's for a bank.
+        const rows: usize = if (o.picks > 0) 1 else o.m;
+        const unit = unitElems(o.ty);
+        // The column-major walk: 32-weight units, a row of at least 32 of them, few activation rows.
+        const cols = unit == 32 and rows <= 2 and o.k / 32 >= SIMD_WIDTH;
+        // Weight rows per simdgroup: a thread keeps rows x per running sums, held to ~16 floats so they stay in
+        // registers; small weights are latency bound, so fewer rows a simdgroup put more of them in flight.
+        var rpt: usize = if (o.picks > 0) GATHER_RPT else if (cols) 2 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
+        // Weight rows in all: a pair's are the two weights' by turns, so no less than two a simdgroup.
+        const n = o.n << @intFromBool(o.pair);
+        const least: usize = if (o.pair) 2 else 1;
+        while (o.picks == 0 and rpt > least and n / rpt < MIN_SIMDGROUPS) rpt /= 2;
+        rpt = @max(rpt, least);
+        const sgs: usize = if (o.picks > 0) GATHER_SIMDGROUPS else SIMDGROUPS;
+        var macros: std.ArrayList(Macro) = .empty;
+        defer macros.deinit(self.gpa);
+        try macros.appendSlice(self.gpa, &.{
+            .{ .name = "TY", .value = @backingInt(o.ty) },      .{ .name = "K", .value = @intCast(o.k) },
+            .{ .name = "N", .value = @intCast(o.n) },           .{ .name = "M", .value = @intCast(o.m) },
+            .{ .name = "RPT", .value = @intCast(rpt) },         .{ .name = "COLS", .value = @intFromBool(cols) },
+            .{ .name = "XS", .value = @intCast(if (o.xs == 0) o.k else o.xs) }, .{ .name = "ACT", .value = @intFromEnum(o.act) },
+            .{ .name = "HC", .value = @intCast(o.hc) },         .{ .name = "LOW", .value = @intCast(o.low) },
+            .{ .name = "PICKS", .value = @intCast(o.picks) },   .{ .name = "XDIV", .value = @intCast(if (o.own_rows) 1 else @max(o.picks, 1)) },
+            .{ .name = "PAIR", .value = @intFromBool(o.pair) },
+        });
+        if (o.os != 0) try macros.append(self.gpa, .{ .name = "OS", .value = @intCast(o.os) });
+        if (wantsSlices(unit, o.k)) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
+        const p = try self.get("matvec", macros.items);
+        return .{ .pipeline = p, .groups = .{ 1, (n + rpt * sgs - 1) / (rpt * sgs), if (o.picks > 0) o.m * o.picks else 1 }, .group = .{ SIMD_WIDTH, sgs, 1 } };
+    }
+
+    /// A hyper-connection's read (kernels/hc_mix.metal): buffers 0 the up projection, 1 the low-rank rows, 2 the
+    /// normed streams, 3 out [m, dim].
+    pub fn hcMix(self: *Kernels, ty: GgmlType, low: usize, dim: usize, hc: usize, m: usize, xs: usize) !Launch {
+        var macros: std.ArrayList(Macro) = .empty;
+        defer macros.deinit(self.gpa);
+        try macros.appendSlice(self.gpa, &.{
+            .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(low) },
+            .{ .name = "N", .value = @intCast(hc * dim) }, .{ .name = "M", .value = @intCast(m) },
+            .{ .name = "XS", .value = @intCast(xs) },    .{ .name = "COLS", .value = 0 },
+            .{ .name = "HC", .value = @intCast(hc) },    .{ .name = "DIM", .value = @intCast(dim) },
+        });
+        if (wantsSlices(unitElems(ty), low)) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
+        const p = try self.get("hc_mix", macros.items);
+        return .{ .pipeline = p, .groups = .{ 1, (dim + SIMDGROUPS - 1) / SIMDGROUPS, 1 }, .group = .{ SIMD_WIDTH, SIMDGROUPS, 1 } };
+    }
+
+    /// out[rows, n] = act(a[rows, k] b[n, k]^T) on the matrix units, a and b halfs, out floats or, `half_out`, halfs
+    /// (kernels/gemm.metal), `per` rows a token. Buffers:
+    /// 0 a, 1 b, 2 out, 3 what the activation reads, 4 the control block. The grid's y counts GEMM_ROWS rows.
+    pub fn gemm(self: *Kernels, k: usize, n: usize, act: Act, hc: usize, low: usize, half_out: bool, per: usize) !Launch {
+        // Half as wide a tile where that leaves fewer idle columns: the hyper-connections' 260 outputs.
+        const cols: usize = if ((n - 1) % GEMM_COLS < GEMM_COLS / 2) GEMM_COLS / 2 else GEMM_COLS;
+        const simdgroups = GEMM_SIMDGROUPS * cols / GEMM_COLS;
+        const p = try self.get("gemm", &.{
+            .{ .name = "K", .value = @intCast(k) },         .{ .name = "N", .value = @intCast(n) },
+            .{ .name = "ACT", .value = @intFromEnum(act) }, .{ .name = "HC", .value = @intCast(hc) },
+            .{ .name = "LOW", .value = @intCast(low) },     .{ .name = "TM", .value = GEMM_ROWS },
+            .{ .name = "TN", .value = @intCast(cols) },     .{ .name = "SGS", .value = @intCast(simdgroups) },
+            .{ .name = "HOUT", .value = @intFromBool(half_out) }, .{ .name = "PER", .value = @intCast(per) },
+        });
+        return .{ .pipeline = p, .groups = .{ (n + cols - 1) / cols, 1, 1 }, .group = .{ SIMD_WIDTH * simdgroups, 1, 1 } };
+    }
+
+    /// How a lane holds its elements of a matrix multiply's result (kernels/model.h `RUN`): in fours on the matrix
+    /// units of an M5, in twos where simdgroup matrices multiply.
+    pub fn run(self: *const Kernels) Macro {
+        return .{ .name = "RUN", .value = if (self.dev.matrixUnits()) 4 else 2 };
+    }
+
+    /// An MoE bank over a chunk's pairs sorted by expert (kernels/moe_gather.metal): `n` outputs
+    /// an expert. Buffers: 0 x, 1 the bank, 2 out, 3 the gate rows (`.swiglu`) or, `pair`, the up bank, 4 the picks,
+    /// 5 the order, 6 the runs. The grid's y counts tiles of MOE_TILE_ROWS rows.
+    pub fn moeGather(self: *Kernels, ty: GgmlType, k: usize, n: usize, experts: usize, act: Act, pair: bool) !Launch {
+        std.debug.assert(k % 64 == 0 and n % 64 == 0);
+        const cols: usize = if (pair) 32 else 64;
+        const p = try self.get("moe_gather", &.{
+            .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(k) },
+            .{ .name = "N", .value = @intCast(n) },      .{ .name = "EXPERTS", .value = @intCast(experts) },
+            .{ .name = "ACT", .value = @intFromEnum(act) }, .{ .name = "PAIR", .value = @intFromBool(pair) },
+            .{ .name = "TR", .value = MOE_TILE_ROWS },   self.run(),
+        });
+        return .{ .pipeline = p, .groups = .{ n / cols, 1, 1 }, .group = .{ 128, 1, 1 } };
+    }
+
+    /// The `n` weights at w as halfs, for `gemm`: buffers w, out.
+    pub fn dequantHalf(self: *Kernels, ty: GgmlType, n: usize) !Launch {
+        const unit: usize = if (ty.isQuantized()) ty.unitElems() else 4;
+        std.debug.assert(n % unit == 0);
+        const p = try self.get("dequant", &.{ .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(n) }, .{ .name = "HALF", .value = 1 }, .{ .name = "STAGE", .value = 1 } });
+        return .{ .pipeline = p, .groups = .{ (n / unit + 1023) / 1024, 1, 1 }, .group = .{ 1024, 1, 1 } };
+    }
+
+    /// The `n` weights at w as f32: buffers w, out.
+    pub fn dequant(self: *Kernels, ty: GgmlType, n: usize) !Launch {
+        const unit: usize = if (ty.isQuantized()) ty.unitElems() else 4;
+        std.debug.assert(n % unit == 0);
+        const p = try self.get("dequant", &.{ .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(n) } });
+        return .{ .pipeline = p, .groups = .{ (n / unit + 63) / 64, 1, 1 }, .group = .{ 64, 1, 1 } };
+    }
+
+    /// The pipeline of function `file`'s stem in `file`.metal under `macros`, compiled on first use. Thread-safe.
+    pub fn get(self: *Kernels, comptime file: []const u8, macros: []const Macro) !metal.Pipeline {
+        var kbuf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&kbuf);
+        try w.writeAll(file);
+        for (macros) |m| try w.print("|{s}={d}", .{ m.name, m.value });
+        const key = w.buffered();
+
+        self.lock.lock();
+        if (self.pipelines.get(key)) |p| {
+            self.lock.unlock();
+            return p;
+        }
+        const src = self.source(file ++ ".metal") catch |e| {
+            self.lock.unlock();
+            return e;
+        };
+        self.lock.unlock();
+
+        const pool = metal.Pool.open();
+        defer pool.close();
+        var diag: []const u8 = "";
+        const lib = self.dev.library(src, macros, &diag) catch |e| {
+            std.debug.print("kernel {s}: {s}\n", .{ key, diag });
+            return e;
+        };
+        defer metal.release(lib);
+        const p = try self.dev.pipeline(lib, file);
+
+        self.lock.lock();
+        defer self.lock.unlock();
+        const gop = try self.pipelines.getOrPut(self.gpa, key);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = try self.gpa.dupe(u8, key);
+            gop.value_ptr.* = p;
+        }
+        return gop.value_ptr.*;
+    }
+};

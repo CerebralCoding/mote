@@ -1,0 +1,419 @@
+//! Images. A picture's bytes become the rows the trunk takes in place of token embeddings: ImageIO decodes it, it is
+//! resized as the release's processor does (to whole 2 x 2 blocks of patches within the pixel bounds, by Pillow's
+//! bicubic), cut into patches and run through the mmproj's tower on the GPU: the patch embedding, the tower's
+//! blocks, and the merger that makes one row of the trunk's width out of each block of patches. Math: transformers'
+//! modeling_qwen4_exp.py (`Qwen4ExpVisionModel`).
+const std = @import("std");
+const gguf = @import("gguf.zig");
+const quants = @import("quants.zig");
+const metal = @import("metal.zig");
+const kernels = @import("kernels.zig");
+const model = @import("model.zig");
+const os = @import("os.zig");
+
+const Buf = metal.Buffer;
+/// What an image takes on its way to rows is freed with it: a tower's own allocator may never free.
+const scratch = std.heap.c_allocator;
+
+/// The pixels an image is brought within. The least is the release's (preprocessor_config.json); its most is 16.7
+/// million, which the tower would take minutes over, every patch attending every patch: 1536 x 1536, 2,304 tokens,
+/// as mlx-serve caps it.
+const min_pixels = 256 * 256;
+const max_pixels = 1536 * 1536;
+
+extern "c" fn CFDataCreate(allocator: ?*anyopaque, bytes: [*]const u8, len: isize) ?*anyopaque;
+extern "c" fn CFRelease(object: ?*anyopaque) void;
+extern "c" fn CGImageSourceCreateWithData(data: ?*anyopaque, options: ?*anyopaque) ?*anyopaque;
+extern "c" fn CGImageSourceCreateImageAtIndex(source: ?*anyopaque, index: usize, options: ?*anyopaque) ?*anyopaque;
+extern "c" fn CGImageGetWidth(image: ?*anyopaque) usize;
+extern "c" fn CGImageGetHeight(image: ?*anyopaque) usize;
+extern "c" fn CGColorSpaceCreateDeviceRGB() ?*anyopaque;
+extern "c" fn CGBitmapContextCreate(data: [*]u8, w: usize, h: usize, bits: usize, row_bytes: usize, space: ?*anyopaque, info: u32) ?*anyopaque;
+extern "c" fn CGContextSetRGBFillColor(ctx: ?*anyopaque, r: f64, g: f64, b: f64, a: f64) void;
+extern "c" fn CGContextFillRect(ctx: ?*anyopaque, rect: Rect) void;
+extern "c" fn CGContextDrawImage(ctx: ?*anyopaque, rect: Rect, image: ?*anyopaque) void;
+const Rect = extern struct { x: f64 = 0, y: f64 = 0, w: f64, h: f64 };
+
+/// Pixels of four bytes, red, green, blue and one unused, row by row from the top.
+const Pixels = struct { px: []u8, w: usize, h: usize };
+
+/// kernels/vision.h `Grid`.
+const Grid = extern struct { rows: u32, gw: u32 };
+
+/// A weight as `gemm` binds it: `n` rows of `k` halfs.
+const Weight = struct { buf: Buf, off: usize, k: usize, n: usize };
+
+/// An image on its way through the tower: the streams, a row a patch (the trunk's rows at the end); a block's
+/// normed input, then its attention's output; its queries, keys and values, a patch's in a row, and as a matrix a
+/// head; its MLP's hidden rows.
+const Work = struct { x: Buf, h: Buf, qkv: Buf, heads: Buf, hidden: Buf, grid: Grid };
+
+/// The attention's tile (kernels/vis_attn.metal): queries by keys, and the simdgroups on it. The best of sixteen
+/// shapes on an M5 Ultra and within 3% of it on an M4 Max, where the linears take most of an image's time.
+const attn_rows = 16;
+const attn_keys = 64;
+const attn_simdgroups = 2;
+
+/// An image's rows for the trunk, `gh * gw` of them, row by row of the grid.
+pub const Rows = struct { gh: u32, gw: u32, rows: []f32 };
+
+pub const Tower = struct {
+    gpa: std.mem.Allocator,
+    dev: metal.Device,
+    ker: *kernels.Kernels,
+    file: gguf.File,
+    /// The 2-D weights as halfs: bound where the file has them when it has them so, else decoded once.
+    weights: std.StringHashMapUnmanaged(Weight) = .empty,
+    /// Every 1-D tensor as f32, and where each starts.
+    params: Buf,
+    param_at: std.StringHashMapUnmanaged(usize) = .empty,
+    /// The learned positions, a row per cell of a `side` x `side` grid.
+    table: []f32,
+    side: usize,
+    /// `gemm` reads its row count from a forward's control block: the tower's own.
+    ctl: Buf,
+    blocks: usize,
+    dim: usize,
+    heads: usize,
+    patch: usize,
+    /// The trunk's width.
+    out: usize,
+
+    /// The tower of the mmproj at `path`, for a trunk `width` wide.
+    pub fn load(gpa: std.mem.Allocator, dev: metal.Device, ker: *kernels.Kernels, path: []const u8, width: usize) !*Tower {
+        var file = try gguf.File.open(gpa, path);
+        errdefer file.deinit();
+        const p = "clip.vision.";
+        const mean = file.getArray(p ++ "image_mean") orelse return error.UnsupportedTower;
+        const scale = file.getArray(p ++ "image_std") orelse return error.UnsupportedTower;
+        // What the code below assumes of it: Qwen's merger over 2 x 2 patches, and pixels scaled to -1..1.
+        if (!std.mem.eql(u8, file.getString("clip.projector_type") orelse "", "qwen3vl_merger") or file.getInt(p ++ "spatial_merge_size") != 2 or
+            file.getInt(p ++ "projection_dim") != @as(i64, @intCast(width)) or mean.float(0) != 0.5 or scale.float(0) != 0.5 or file.firstUnsupportedTensor() != null) return error.UnsupportedTower;
+        const t = try gpa.create(Tower);
+        t.* = .{
+            .gpa = gpa,
+            .dev = dev,
+            .ker = ker,
+            .file = file,
+            .params = undefined,
+            .table = undefined,
+            .side = undefined,
+            .ctl = try dev.buffer(@sizeOf(model.Ctl)),
+            .blocks = @intCast(file.getInt(p ++ "block_count") orelse return error.UnsupportedTower),
+            .dim = @intCast(file.getInt(p ++ "embedding_length") orelse return error.UnsupportedTower),
+            .heads = @intCast(file.getInt(p ++ "attention.head_count") orelse return error.UnsupportedTower),
+            .patch = @intCast(file.getInt(p ++ "patch_size") orelse return error.UnsupportedTower),
+            .out = width,
+        };
+        try t.wrap();
+        // A first image now rather than in a request: the kernels compile on first use.
+        var gray: [64 * 64 * 4]u8 = @splat(128);
+        scratch.free((try t.run(scratch, .{ .px = &gray, .w = 64, .h = 64 })).rows);
+        return t;
+    }
+
+    /// The file's tensors as the kernels take them.
+    fn wrap(t: *Tower) !void {
+        const gpa = t.gpa;
+        const tensors = &t.file.tensors;
+        const page = std.heap.pageSize();
+        const mapped = t.file.maps[0];
+        const map = try t.dev.bufferNoCopy(mapped.ptr[0 .. (mapped.len + page - 1) / page * page]);
+        var floats: usize = 0;
+        for (tensors.values()) |ten| floats += if (ten.n_dims == 1) @as(usize, @intCast(ten.elems())) else 0;
+        t.params = try t.dev.buffer(floats * 4);
+        const params = t.params.as(f32);
+        var at: usize = 0;
+        // A still image is both frames of the patch embedding's two-frame convolution: its two kernels add up to
+        // one weight, a row an output, a patch's pixels by colour, row and column.
+        const stem = "v.patch_embd.weight";
+        const k = 3 * t.patch * t.patch;
+        const kernel = try gpa.alloc(f32, 2 * t.dim * k);
+        defer gpa.free(kernel);
+        for (tensors.keys(), tensors.values()) |name, ten| {
+            const n: usize = @intCast(ten.elems());
+            if (ten.n_dims == 1) {
+                try quants.dequantize(ten.ty, ten.data, params[at..][0..n]);
+                try t.param_at.put(gpa, name, at * 4);
+                at += n;
+            } else if (std.mem.eql(u8, name, "v.position_embd.weight")) {
+                t.table = try gpa.alloc(f32, n);
+                try quants.dequantize(ten.ty, ten.data, t.table);
+                t.side = std.math.sqrt(n / t.dim);
+            } else if (std.mem.startsWith(u8, name, stem)) {
+                if (n != t.dim * k) return error.UnsupportedTower;
+                try quants.dequantize(ten.ty, ten.data, kernel[@intFromBool(name.len > stem.len) * n ..][0..n]);
+            } else if (ten.ty == .f16) {
+                try t.weights.put(gpa, name, .{ .buf = map, .off = @intCast(ten.offset), .k = @intCast(ten.dims[0]), .n = n / @as(usize, @intCast(ten.dims[0])) });
+            } else {
+                const halfs = try t.dev.buffer(n * 2);
+                const cmds = t.dev.commands();
+                cmds.setBuffer(map, @intCast(ten.offset), 0);
+                cmds.setBuffer(halfs, 0, 1);
+                cmds.launch(try t.ker.dequantHalf(ten.ty, n));
+                cmds.commit();
+                try cmds.wait();
+                try t.weights.put(gpa, name, .{ .buf = halfs, .off = 0, .k = @intCast(ten.dims[0]), .n = n / @as(usize, @intCast(ten.dims[0])) });
+            }
+        }
+        const sum = try t.dev.buffer(t.dim * k * 2);
+        for (sum.as(f16), kernel[0 .. t.dim * k], kernel[t.dim * k ..]) |*to, a, b| to.* = @floatCast(a + b);
+        try t.weights.put(gpa, stem, .{ .buf = sum, .off = 0, .k = k, .n = t.dim });
+    }
+
+    /// The image in `bytes`, of any format ImageIO reads, as the trunk's rows, which are `a`'s.
+    pub fn embed(t: *Tower, a: std.mem.Allocator, bytes: []const u8) !Rows {
+        const clock = os.nowNs();
+        const image = try decode(bytes);
+        defer scratch.free(image.px);
+        const rows = try t.run(a, image);
+        std.debug.print("image: {d} x {d}, {d} tokens in {d:.0} ms\n", .{ image.w, image.h, rows.gh * rows.gw, os.msSince(clock) });
+        return rows;
+    }
+
+    fn run(t: *Tower, a: std.mem.Allocator, image: Pixels) !Rows {
+        const size = try fit(image.h, image.w, 2 * t.patch);
+        const px = try resize(image, size[1], size[0]);
+        defer scratch.free(px);
+        // The grid in patches, and the patches in merge order.
+        const gh = size[0] / t.patch;
+        const gw = size[1] / t.patch;
+        const n = gh * gw;
+        const k = 3 * t.patch * t.patch;
+        const x = try t.dev.buffer(n * t.dim * 4);
+        defer x.deinit();
+        const h = try t.dev.buffer(n * t.dim * 2);
+        defer h.deinit();
+        const qkv = try t.dev.buffer(n * 3 * t.dim * 2);
+        defer qkv.deinit();
+        const heads = try t.dev.buffer((n * 3 * t.dim + attn_keys * t.dim / t.heads) * 2);
+        defer heads.deinit();
+        const hidden = try t.dev.buffer(n * @max((try t.weight("v.blk.0.", "ffn_up")).n, t.dim) * 2);
+        defer hidden.deinit();
+
+        const patches = h.as(f16);
+        const positions = x.as(f32);
+        for (0..n) |m| {
+            const row = m / 4 / (gw / 2) * 2 + m % 4 / 2;
+            const col = m / 4 % (gw / 2) * 2 + m % 2;
+            for (0..3) |c| for (0..t.patch) |y| for (0..t.patch) |i| {
+                const v: f32 = @floatFromInt(px[((row * t.patch + y) * size[1] + col * t.patch + i) * 4 + c]);
+                patches[m * k + (c * t.patch + y) * t.patch + i] = @floatCast(v / 127.5 - 1);
+            };
+            // The patch's learned position: the table's grid stretched over the image's, corner on corner.
+            const top, const down = along(row, gh, t.side);
+            const left, const right = along(col, gw, t.side);
+            const cell = positions[m * t.dim ..][0..t.dim];
+            @memset(cell, 0);
+            for ([_]usize{ top, @min(top + 1, t.side - 1) }, [_]f32{ 1 - down, down }) |ty, wy| {
+                for ([_]usize{ left, @min(left + 1, t.side - 1) }, [_]f32{ 1 - right, right }) |tx, wx| {
+                    for (cell, t.table[(ty * t.side + tx) * t.dim ..][0..t.dim]) |*to, from| to.* += wy * wx * from;
+                }
+            }
+        }
+
+        const pool = metal.Pool.open();
+        defer pool.close();
+        t.ctl.as(model.Ctl)[0].n = @intCast(n / 4);
+        const work = Work{ .x = x, .h = h, .qkv = qkv, .heads = heads, .hidden = hidden, .grid = .{ .rows = @intCast(n), .gw = @intCast(gw) } };
+        // The patch embedding, each block and the merger are a command buffer each: a large image's attention
+        // takes its time. An encoder must end, whatever became of its dispatches.
+        for (0..t.blocks + 2) |stage| {
+            const cmds = t.dev.commands();
+            const encoded = t.encode(cmds, stage, work);
+            cmds.commit();
+            try encoded;
+            try cmds.wait();
+        }
+        return .{ .gh = @intCast(gh / 2), .gw = @intCast(gw / 2), .rows = try a.dupe(f32, x.as(f32)[0 .. n / 4 * t.out]) };
+    }
+
+    /// Stage 0: the patch embedding, onto the positions. The last: the merger. Between them, the blocks.
+    fn encode(t: *const Tower, cmds: metal.Commands, stage: usize, w: Work) !void {
+        if (stage == 0) return t.linear(cmds, "v.", "patch_embd", w.h, w.x, .bias_add, false, 4);
+        if (stage > t.blocks) {
+            // Four patches' rows in a line are one row of four times the width.
+            try t.norm(cmds, "v.", "post_ln", w);
+            try t.linear(cmds, "", "mm.0", w.h, w.hidden, .gelu_erf, true, 1);
+            return t.linear(cmds, "", "mm.2", w.hidden, w.x, .bias, false, 1);
+        }
+        var name: [16]u8 = undefined;
+        const block = try std.fmt.bufPrint(&name, "v.blk.{d}.", .{stage - 1});
+        const head = [_]kernels.Macro{ .{ .name = "HEADS", .value = @intCast(t.heads) }, .{ .name = "HD", .value = @intCast(t.dim / t.heads) } };
+        try t.norm(cmds, block, "ln1", w);
+        try t.linear(cmds, block, "attn_qkv", w.h, w.qkv, .bias, true, 4);
+        cmds.setPipeline(try t.ker.get("vis_rope", &head));
+        cmds.setBuffer(w.qkv, 0, 0);
+        cmds.setBuffer(w.heads, 0, 1);
+        cmds.setBytes(std.mem.asBytes(&w.grid), 2);
+        cmds.dispatch(.{ (3 * t.dim / 2 + 63) / 64, w.grid.rows, 1 }, .{ 64, 1, 1 });
+        cmds.setPipeline(try t.ker.get("vis_attn", &(head ++ [_]kernels.Macro{ .{ .name = "TM", .value = attn_rows }, .{ .name = "TN", .value = attn_keys }, .{ .name = "SGS", .value = attn_simdgroups } })));
+        cmds.setBuffer(w.heads, 0, 0);
+        cmds.setBuffer(w.h, 0, 1);
+        cmds.setBytes(std.mem.asBytes(&w.grid), 2);
+        cmds.dispatch(.{ t.heads, (w.grid.rows + attn_rows - 1) / attn_rows, 1 }, .{ 32 * attn_simdgroups, 1, 1 });
+        try t.linear(cmds, block, "attn_out", w.h, w.x, .bias_add, false, 4);
+        try t.norm(cmds, block, "ln2", w);
+        try t.linear(cmds, block, "ffn_up", w.h, w.hidden, .gelu, true, 4);
+        try t.linear(cmds, block, "ffn_down", w.hidden, w.x, .bias_add, false, 4);
+    }
+
+    fn weight(t: *const Tower, block: []const u8, leaf: []const u8) !Weight {
+        var buf: [48]u8 = undefined;
+        return t.weights.get(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ block, leaf })) orelse error.MissingTensor;
+    }
+
+    /// The 1-D tensor `block``leaf` at buffer `index`.
+    fn param(t: *const Tower, cmds: metal.Commands, block: []const u8, leaf: []const u8, index: usize) !void {
+        var buf: [48]u8 = undefined;
+        cmds.setBuffer(t.params, t.param_at.get(try std.fmt.bufPrint(&buf, "{s}{s}", .{ block, leaf })) orelse return error.MissingTensor, index);
+    }
+
+    /// out = act(in w^T + b) for the linear `block``leaf`, `per` rows a token (kernels/gemm.metal).
+    fn linear(t: *const Tower, cmds: metal.Commands, block: []const u8, comptime leaf: []const u8, in: Buf, out: Buf, act: kernels.Act, half_out: bool, per: usize) !void {
+        const w = try t.weight(block, leaf);
+        var l = try t.ker.gemm(w.k, w.n, act, 1, 0, half_out, per);
+        l.groups[1] = (t.ctl.as(model.Ctl)[0].n * per + kernels.GEMM_ROWS - 1) / kernels.GEMM_ROWS;
+        cmds.setBuffer(in, 0, 0);
+        cmds.setBuffer(w.buf, w.off, 1);
+        cmds.setBuffer(out, 0, 2);
+        try t.param(cmds, block, leaf ++ ".bias", 3);
+        cmds.setBuffer(t.ctl, 0, 4);
+        cmds.launch(l);
+    }
+
+    /// h = the layer norm `block``leaf` of the streams, as halfs (kernels/vis_norm.metal).
+    fn norm(t: *const Tower, cmds: metal.Commands, block: []const u8, comptime leaf: []const u8, w: Work) !void {
+        cmds.setPipeline(try t.ker.get("vis_norm", &.{.{ .name = "DIM", .value = @intCast(t.dim) }}));
+        cmds.setBuffer(w.x, 0, 0);
+        try t.param(cmds, block, leaf ++ ".weight", 1);
+        try t.param(cmds, block, leaf ++ ".bias", 2);
+        cmds.setBuffer(w.h, 0, 3);
+        cmds.dispatch(.{ w.grid.rows, 1, 1 }, .{ t.dim / 4, 1, 1 });
+    }
+};
+
+/// Where cell `i` of `n` falls in a table `side` long whose ends meet the cells' ends: the table cell before it, and
+/// how far it is on the way to the next.
+fn along(i: usize, n: usize, side: usize) struct { usize, f32 } {
+    if (n == 1) return .{ 0, 0 };
+    const at = @as(f32, @floatFromInt(i * (side - 1))) / @as(f32, @floatFromInt(n - 1));
+    return .{ @intFromFloat(at), at - @floor(at) };
+}
+
+/// The image over white, as wide and tall as its file has it.
+fn decode(bytes: []const u8) !Pixels {
+    const data = CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse return error.UnreadableImage;
+    defer CFRelease(data);
+    const source = CGImageSourceCreateWithData(data, null) orelse return error.UnreadableImage;
+    defer CFRelease(source);
+    const image = CGImageSourceCreateImageAtIndex(source, 0, null) orelse return error.UnreadableImage;
+    defer CFRelease(image);
+    const w = CGImageGetWidth(image);
+    const h = CGImageGetHeight(image);
+    if (w == 0 or h == 0) return error.UnreadableImage;
+    const px = try scratch.alloc(u8, w * h * 4);
+    errdefer scratch.free(px);
+    const space = CGColorSpaceCreateDeviceRGB();
+    defer CFRelease(space);
+    // kCGImageAlphaNoneSkipLast: red, green, blue, and a byte nothing reads.
+    const ctx = CGBitmapContextCreate(px.ptr, w, h, 8, w * 4, space, 5) orelse return error.UnreadableImage;
+    defer CFRelease(ctx);
+    const all = Rect{ .w = @floatFromInt(w), .h = @floatFromInt(h) };
+    CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
+    CGContextFillRect(ctx, all);
+    CGContextDrawImage(ctx, all, image);
+    return .{ .px = px, .w = w, .h = h };
+}
+
+/// The height and width an `h` x `w` image is resized to: multiples of `unit` near its own, scaled together to
+/// within the pixel bounds (the processor's `smart_resize`).
+fn fit(h: usize, w: usize, unit: usize) ![2]usize {
+    if (@max(h, w) > 200 * @min(h, w)) return error.UnreadableImage;
+    const u: f64 = @floatFromInt(unit);
+    const fh: f64 = @floatFromInt(h);
+    const fw: f64 = @floatFromInt(w);
+    var th = @max(u, nearest(fh / u) * u);
+    var tw = @max(u, nearest(fw / u) * u);
+    if (th * tw > max_pixels) {
+        const beta = @sqrt(fh * fw / max_pixels);
+        th = @max(u, @floor(fh / beta / u) * u);
+        tw = @max(u, @floor(fw / beta / u) * u);
+    } else if (th * tw < min_pixels) {
+        const beta = @sqrt(min_pixels / (fh * fw));
+        th = @ceil(fh * beta / u) * u;
+        tw = @ceil(fw * beta / u) * u;
+    }
+    return .{ @intFromFloat(th), @intFromFloat(tw) };
+}
+
+/// Python's `round`: a half goes to the even neighbour.
+fn nearest(x: f64) f64 {
+    const down = @floor(x);
+    return if (x - down == 0.5) down + @mod(down, 2) else @round(x);
+}
+
+/// One axis of Pillow's resize: each output pixel's first input pixel and its taps' weights in 22-bit fixed point,
+/// `per` to a pixel (those past the input's end are 0). Shrinking, the bicubic kernel widens with the scale.
+const Taps = struct {
+    first: []usize,
+    weights: []i32,
+    per: usize,
+
+    fn init(in: usize, out: usize) !Taps {
+        const scale = @as(f64, @floatFromInt(in)) / @as(f64, @floatFromInt(out));
+        const wide = @max(scale, 1);
+        const reach = 2 * wide;
+        const per: usize = @intFromFloat(@ceil(reach) * 2 + 1);
+        const first = try scratch.alloc(usize, out);
+        const weights = try scratch.alloc(i32, out * per);
+        const taps = try scratch.alloc(f64, per);
+        defer scratch.free(taps);
+        @memset(weights, 0);
+        for (first, 0..) |*f, o| {
+            const center = (@as(f64, @floatFromInt(o)) + 0.5) * scale;
+            const lo: usize = @intFromFloat(@max(0, center - reach + 0.5));
+            const hi = @min(in, @as(usize, @intFromFloat(center + reach + 0.5)));
+            var total: f64 = 0;
+            for (taps[0 .. hi - lo], lo..) |*tap, i| {
+                const d = @abs((@as(f64, @floatFromInt(i)) + 0.5 - center) / wide);
+                tap.* = if (d < 1) (1.5 * d - 2.5) * d * d + 1 else if (d < 2) ((-0.5 * d + 2.5) * d - 4) * d + 2 else 0;
+                total += tap.*;
+            }
+            for (weights[o * per ..][0 .. hi - lo], taps[0 .. hi - lo]) |*w, tap| w.* = @intFromFloat(@round(tap / total * (1 << 22)));
+            f.* = lo;
+        }
+        return .{ .first = first, .weights = weights, .per = per };
+    }
+
+    fn deinit(t: Taps) void {
+        scratch.free(t.first);
+        scratch.free(t.weights);
+    }
+
+    /// Output pixel `o`'s channel: the taps' sum over the bytes `step` apart from `from`, which is input pixel 0's.
+    fn at(t: Taps, o: usize, from: [*]const u8, step: usize, in: usize) u8 {
+        var sum: i64 = 1 << 21;
+        const first = t.first[o];
+        for (t.weights[o * t.per ..][0..@min(t.per, in - first)], 0..) |w, j| sum += @as(i64, from[(first + j) * step]) * w;
+        return @intCast(std.math.clamp(sum >> 22, 0, 255));
+    }
+};
+
+/// `image` at `w` x `h` as Pillow's bicubic `resize` makes it: across, then down, each pass rounded to bytes.
+fn resize(image: Pixels, w: usize, h: usize) ![]u8 {
+    const across = try Taps.init(image.w, w);
+    defer across.deinit();
+    const down = try Taps.init(image.h, h);
+    defer down.deinit();
+    const mid = try scratch.alloc(u8, image.h * w * 4);
+    defer scratch.free(mid);
+    for (0..image.h) |y| for (0..w) |x| for (0..3) |c| {
+        mid[(y * w + x) * 4 + c] = if (w == image.w) image.px[(y * w + x) * 4 + c] else across.at(x, image.px.ptr + y * image.w * 4 + c, 4, image.w);
+    };
+    const out = try scratch.alloc(u8, h * w * 4);
+    for (0..h) |y| for (0..w) |x| for (0..3) |c| {
+        out[(y * w + x) * 4 + c] = if (h == image.h) mid[(y * w + x) * 4 + c] else down.at(y, mid.ptr + x * 4 + c, w * 4, image.h);
+    };
+    return out;
+}
