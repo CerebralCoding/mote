@@ -298,6 +298,16 @@ const Step = struct {
     rows: ?struct { axis: u8, per: usize, mul: usize = 1, plus: usize = 0 } = null,
 };
 
+/// Bytes [start, end) of a shard, and where they are held.
+const Window = struct { shard: u32, start: usize, end: usize, buf: Buf };
+const Span = struct {
+    start: usize,
+    end: usize,
+    fn before(_: void, a: Span, b: Span) bool {
+        return a.start < b.start;
+    }
+};
+
 /// A weight as the kernels bind it.
 const Weight = struct {
     /// The tensor's name past its block: what a profile lists its matvec as.
@@ -414,8 +424,8 @@ pub const Model = struct {
     ctx: usize,
     dev: metal.Device,
     ker: kernels.Kernels,
-    /// The mapped shards as buffers (null: nothing binds from that shard).
-    shards: []?Buf,
+    /// The mapped shards as buffers, in windows: Metal caps a buffer's length, and a shard may be longer.
+    windows: []Window,
     /// Every 1-D tensor and conv kernel as f32, and where each starts.
     params: Buf,
     param_at: std.StringHashMapUnmanaged(usize) = .empty,
@@ -463,7 +473,7 @@ pub const Model = struct {
             .ctx = (ctx + hp.compress - 1) / hp.compress * hp.compress,
             .dev = dev,
             .ker = try kernels.Kernels.init(gpa, dev),
-            .shards = try gpa.alloc(?Buf, file.maps.len),
+            .windows = &.{},
             .params = undefined,
             .table = table,
             .scratch = undefined,
@@ -484,21 +494,35 @@ pub const Model = struct {
         return md;
     }
 
-    /// Every shard a kernel reads from as a no-copy buffer over its mapping, its pages touched once here so the
-    /// first forward does not pay for them (PLAN.md, stage 0). The n-gram table's rows are copied from its mapping.
+    /// Every shard a kernel reads from as no-copy buffers over its mapping, its pages touched once here so the
+    /// first forward does not pay for them (PLAN.md, stage 0). A window ends between two tensors, so none is split.
+    /// The n-gram table's rows are copied from its mapping.
     fn wrapShards(md: *Model) !void {
-        @memset(md.shards, null);
         const page = std.heap.pageSize();
+        const cap = md.dev.maxBufferLength() / page * page;
+        var spans: std.ArrayList(Span) = .empty;
+        defer spans.deinit(md.gpa);
+        var windows: std.ArrayList(Window) = .empty;
         var touched: u64 = 0;
-        for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
-            if (md.shards[t.shard] != null or std.mem.eql(u8, name, "per_layer_token_embd.weight")) continue;
-            // The mapping covers whole pages: its last one reads as zeros past the file's end.
-            const map = md.file.maps[t.shard];
-            const len = (map.len + page - 1) / page * page;
-            md.shards[t.shard] = try md.dev.bufferNoCopy(map.ptr[0..len]);
-            var at: usize = 0;
-            while (at < map.len) : (at += page) touched += map[at];
+        for (md.file.maps, 0..) |map, shard| {
+            spans.clearRetainingCapacity();
+            for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
+                if (t.shard == shard and !std.mem.eql(u8, name, "per_layer_token_embd.weight")) try spans.append(md.gpa, .{ .start = @intCast(t.offset), .end = @intCast(t.offset + t.data.len) });
+            }
+            std.mem.sort(Span, spans.items, {}, Span.before);
+            var i: usize = 0;
+            while (i < spans.items.len) {
+                // The mapping covers whole pages: its last one reads as zeros past the file's end.
+                const start = spans.items[i].start / page * page;
+                var end = (spans.items[i].end + page - 1) / page * page;
+                i += 1;
+                while (i < spans.items.len and (spans.items[i].end + page - 1) / page * page - start <= cap) : (i += 1) end = @max(end, (spans.items[i].end + page - 1) / page * page);
+                try windows.append(md.gpa, .{ .shard = @intCast(shard), .start = start, .end = end, .buf = try md.dev.bufferNoCopy(@alignCast(map.ptr[start..end])) });
+                var at = start;
+                while (at < map.len and at < end) : (at += page) touched += map[at];
+            }
         }
+        md.windows = try windows.toOwnedSlice(md.gpa);
         std.mem.doNotOptimizeAway(touched);
     }
 
@@ -599,7 +623,10 @@ pub const Model = struct {
         const t = e.value_ptr.*;
         const key = e.key_ptr.*;
         const leaf = if (std.mem.startsWith(u8, key, "blk.")) key[std.mem.indexOfScalarPos(u8, key, 4, '.').? + 1 ..] else key;
-        return .{ .leaf = leaf, .buf = md.shards[t.shard].?, .off = @intCast(t.offset), .ty = t.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]) };
+        const win = for (md.windows) |w| {
+            if (w.shard == t.shard and t.offset >= w.start and t.offset + t.data.len <= w.end) break w;
+        } else return error.MissingTensor;
+        return .{ .leaf = leaf, .buf = win.buf, .off = @intCast(t.offset - win.start), .ty = t.ty, .k = @intCast(t.dims[0]), .rows = @intCast(t.elems() / t.dims[0]) };
     }
 
     // ---- the forward as a list of dispatches ----
