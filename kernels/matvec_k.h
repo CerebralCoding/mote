@@ -1,6 +1,6 @@
-// Coalesced 16-lanes/block K-quant matvec body for M1/M2 GPUs (no Dynamic Caching): keeps x in a small set of
+// Coalesced 16-lanes/block K-quant / IQ4_XS matvec body for M1/M2 GPUs (no Dynamic Caching): keeps x in a small set of
 // float4 registers (16 floats/row) and reuses it across RPT weight rows with coalesced uint2/ushort loads (full FP32).
-// Expects K % 256 == 0, TY in {12 (Q4_K), 13 (Q5_K), 14 (Q6_K)}, MV_ROWS <= 4.
+// Expects K % 256 == 0, TY in {12 (Q4_K), 13 (Q5_K), 14 (Q6_K), 23 (IQ4_XS)}, MV_ROWS <= 4.
 #ifndef XS
 #define XS K
 #endif
@@ -110,6 +110,43 @@ const uint il = lid & 15;   // 0..15: 16 lanes per block
             const float f0 = float(sc[0]), f1 = float(sc[2]), f2 = float(sc[4]), f3 = float(sc[6]);
             for (uint m = 0; m < MV_ROWS; m++) {
                 sum[r][m] += d * (f0 * dot(w0, x0[m]) + f1 * dot(w1, x1[m]) + f2 * dot(w2, x2[m]) + f3 * dot(w3, x3[m]));
+            }
+        }
+    }
+}
+#elif TY == 23
+{
+    const uint ib = il >> 1;  // 0..7: 32-weight unit
+    const uint c = il & 1;    // 0..1: 8 bytes of nibbles (8 low + 8 high weights)
+    for (uint blk = ix; blk < NB; blk += 2) {
+        const uint xoff = blk * 256 + ib * 32 + c * 8;
+        float4 xl0[MV_ROWS], xl1[MV_ROWS], xh0[MV_ROWS], xh1[MV_ROWS];
+        for (uint m = 0; m < MV_ROWS; m++) {
+            const device float *xm = mv_x + size_t(m) * XS + xoff;
+            xl0[m] = *(const device float4 *)(xm);
+            xl1[m] = *(const device float4 *)(xm + 4);
+            xh0[m] = *(const device float4 *)(xm + 16);
+            xh1[m] = *(const device float4 *)(xm + 20);
+        }
+        for (uint r = 0; r < RPT; r++) {
+            const uint row = MV_ROW(r);
+            if (row >= N) break;
+            const device uint8_t *b = MV_WEIGHT(r) + (size_t(row) * NB + blk) * BB;
+            const uint hdr0 = *(const device uint *)b;
+            const uint scales_l = *(const device uint *)(b + 4);
+            const float d = float(as_type<half>(ushort(hdr0)));
+            const uint ls = ((scales_l >> (4 * ib)) & 0xFu) | ((((hdr0 >> 16) >> (2 * ib)) & 3u) << 4);
+            const float dl = d * float(int(ls) - 32);
+            const uint2 qs = *(const device uint2 *)(b + 8 + 16 * ib + 8 * c);
+            const uchar4 q0 = as_type<uchar4>(qs.x), q1 = as_type<uchar4>(qs.y);
+            const uchar4 l0 = q0 & 15, l1 = q1 & 15, h0 = q0 >> 4, h1 = q1 >> 4;
+            const float4 wl0 = float4(kvalues_iq4nl[l0.x], kvalues_iq4nl[l0.y], kvalues_iq4nl[l0.z], kvalues_iq4nl[l0.w]);
+            const float4 wl1 = float4(kvalues_iq4nl[l1.x], kvalues_iq4nl[l1.y], kvalues_iq4nl[l1.z], kvalues_iq4nl[l1.w]);
+            const float4 wh0 = float4(kvalues_iq4nl[h0.x], kvalues_iq4nl[h0.y], kvalues_iq4nl[h0.z], kvalues_iq4nl[h0.w]);
+            const float4 wh1 = float4(kvalues_iq4nl[h1.x], kvalues_iq4nl[h1.y], kvalues_iq4nl[h1.z], kvalues_iq4nl[h1.w]);
+            for (uint m = 0; m < MV_ROWS; m++) {
+                const float4 acc = fma(wl0, xl0[m], fma(wl1, xl1[m], fma(wh0, xh0[m], wh1 * xh1[m])));
+                sum[r][m] += dl * ((acc.x + acc.y) + (acc.z + acc.w));
             }
         }
     }

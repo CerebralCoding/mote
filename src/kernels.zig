@@ -141,7 +141,7 @@ pub const Kernels = struct {
         // coalesced 16-lanes/block K-quant matvec (kernels/matvec_k.h) and split M across grid.z for wide batches.
         const dyn = self.dev.dynamicCaching();
         const unit = unitElems(o.ty);
-        const coal_k = !dyn and o.picks == 0 and (o.ty == .q4_k or o.ty == .q5_k or o.ty == .q6_k) and o.k % 256 == 0;
+        const coal_k = !dyn and o.picks == 0 and (o.ty == .q4_k or o.ty == .q5_k or o.ty == .q6_k or o.ty == .iq4_xs) and o.k % 256 == 0;
         const split_m = !dyn and o.picks == 0 and (if (coal_k) o.m > 4 else if (unit == 32) o.m > 2 else o.m > 1);
         // Activation rows one instance multiplies at once: every token's for a plain weight, one pick's for a bank.
         const rows: usize = if (o.picks > 0 or split_m) 1 else o.m;
