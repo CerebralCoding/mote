@@ -474,9 +474,10 @@ pub const Model = struct {
     forwards: [Program.count]usize = @splat(0),
 
     /// `ctx`: the longest conversation to make room for, in tokens. `mtp`: use the MTP head if the pack has one.
-    pub fn load(gpa: std.mem.Allocator, path: []const u8, ctx: usize, mtp: bool) !*Model {
+    /// `ple`: optional n-gram table GGUF overriding shard 2 (otherwise auto-resolved).
+    pub fn load(gpa: std.mem.Allocator, path: []const u8, ctx: usize, mtp: bool, ple: ?[]const u8) !*Model {
         const md = try gpa.create(Model);
-        var file = try gguf.File.open(gpa, path);
+        var file = try gguf.File.openWithPle(gpa, path, ple);
         const arch = file.getString("general.architecture") orelse "";
         if (!std.mem.eql(u8, arch, "qwen4exp")) return error.UnsupportedModel;
         if (file.firstUnsupportedTensor()) |name| {

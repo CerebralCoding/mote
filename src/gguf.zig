@@ -177,40 +177,103 @@ pub const File = struct {
 
     /// A split set's first shard (`<stem>-00001-of-0000N.gguf`) opens the whole set.
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !File {
+        return openWithPle(allocator, path, null);
+    }
+
+    /// Opens `path` and its remaining shards. When `ple` is given it replaces the last shard (or appends to a
+    /// single-file GGUF); otherwise a missing final shard falls back to a shared `ngram/Qwen4-35B-A3B-ngram-*.gguf`
+    /// beside the model or one directory up (as GSQ-RCO repos ship it).
+    pub fn openWithPle(allocator: std.mem.Allocator, path: []const u8, ple: ?[]const u8) !File {
         var f = File{ .arena = std.heap.ArenaAllocator.init(allocator) };
         errdefer f.deinit();
         const a = f.arena.allocator();
         const first = try mapFile(a, path);
         try f.parse(first.map, 0);
         const count = std.math.cast(u32, f.getInt("split.count") orelse 1) orelse return error.BadSplit;
-        const maps = try a.alloc(Map, @max(count, 1));
-        const paths = try a.alloc([:0]const u8, maps.len);
+        const extra: usize = if (count <= 1 and ple != null) 1 else 0;
+        const total = @max(count, 1) + extra;
+        const maps = try a.alloc(Map, total);
+        const paths = try a.alloc([:0]const u8, total);
         maps[0] = first.map;
         paths[0] = first.path;
         f.maps = maps[0..1];
         f.paths = paths[0..1];
-        if (count <= 1) return f;
+        if (count <= 1) {
+            if (ple) |ple_path| {
+                const m = try mapFile(a, ple_path);
+                maps[1] = m.map;
+                paths[1] = m.path;
+                f.maps = maps[0..2];
+                f.paths = paths[0..2];
+                try f.mergeShard(allocator, m.map, 1);
+            }
+            return f;
+        }
         var suffix_buf: [32]u8 = undefined;
         const suffix = std.fmt.bufPrint(&suffix_buf, "-00001-of-{d:0>5}.gguf", .{count}) catch return error.BadSplit;
         if (!std.mem.endsWith(u8, path, suffix)) return error.BadSplit;
         const stem = path[0 .. path.len - suffix.len];
         for (1..count) |i| {
-            const shard_path = try std.fmt.allocPrint(a, "{s}-{d:0>5}-of-{d:0>5}.gguf", .{ stem, i + 1, count });
-            const m = try mapFile(a, shard_path);
+            const last = i + 1 == count;
+            const m = if (last and ple != null)
+                try mapFile(a, ple.?)
+            else blk: {
+                const shard_path = try std.fmt.allocPrint(a, "{s}-{d:0>5}-of-{d:0>5}.gguf", .{ stem, i + 1, count });
+                break :blk mapFile(a, shard_path) catch |e| {
+                    if (e != error.FileNotFound or !last) return e;
+                    const shared = try findPle(a, path) orelse return e;
+                    break :blk try mapFile(a, shared);
+                };
+            };
             maps[i] = m.map;
             paths[i] = m.path;
             f.maps = maps[0 .. i + 1];
             f.paths = paths[0 .. i + 1];
-            var part = File{ .arena = std.heap.ArenaAllocator.init(allocator) };
-            defer part.arena.deinit();
-            try part.parse(m.map, @intCast(i));
-            for (part.tensors.keys(), part.tensors.values()) |name, t| {
-                const gop = try f.tensors.getOrPut(a, name);
-                if (gop.found_existing) return error.DuplicateKey;
-                gop.value_ptr.* = t;
-            }
+            try f.mergeShard(allocator, m.map, @intCast(i));
         }
         return f;
+    }
+
+    fn mergeShard(f: *File, allocator: std.mem.Allocator, map: Map, shard: u32) !void {
+        const a = f.arena.allocator();
+        var part = File{ .arena = std.heap.ArenaAllocator.init(allocator) };
+        defer part.arena.deinit();
+        try part.parse(map, shard);
+        for (part.tensors.keys(), part.tensors.values()) |name, t| {
+            const gop = try f.tensors.getOrPut(a, name);
+            if (gop.found_existing) return error.DuplicateKey;
+            gop.value_ptr.* = t;
+        }
+    }
+
+    /// Searches for a shared PLE n-gram table beside `path` or one directory up (preferring Q8_0, then BF16).
+    fn findPle(a: std.mem.Allocator, path: []const u8) !?[]const u8 {
+        const candidates = [_][]const u8{
+            "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+            "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+            "Qwen4-35B-A3B-ngram-Q8_0.gguf",
+            "Qwen4-35B-A3B-ngram-BF16.gguf",
+        };
+        var dir = std.fs.path.dirname(path) orelse ".";
+        for (0..2) |_| {
+            for (candidates) |rel| {
+                const full = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, rel }, 0);
+                var st: std.c.Stat = undefined;
+                if (std.c.stat(full, &st) == 0) return full;
+            }
+            const ngram_dir = try std.fmt.allocPrintSentinel(a, "{s}/ngram", .{dir}, 0);
+            if (std.c.opendir(ngram_dir)) |d| {
+                defer _ = std.c.closedir(d);
+                while (std.c.readdir(d)) |entry| {
+                    const name = std.mem.sliceTo(&entry.name, 0);
+                    if (std.mem.endsWith(u8, name, ".gguf") and std.mem.indexOf(u8, name, "ngram") != null) {
+                        return try std.fmt.allocPrint(a, "{s}/ngram/{s}", .{ dir, name });
+                    }
+                }
+            }
+            dir = std.fs.path.dirname(dir) orelse return null;
+        }
+        return null;
     }
 
     fn mapFile(a: std.mem.Allocator, path: []const u8) !struct { map: Map, path: [:0]const u8 } {

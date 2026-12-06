@@ -1,24 +1,47 @@
-//! The model to run when none is named: the best pack already on this Mac, else one of unsloth's, downloaded.
+//! The model to run when none is named: the best pack already on this Mac, else one of unsloth's or ISTA-DASLab's
+//! GSQ-RCO packs, downloaded.
 const std = @import("std");
 const gguf = @import("gguf.zig");
 const metal = @import("metal.zig");
 const os = @import("os.zig");
 const c = std.c;
 
-const repo = "unsloth/Qwen4-35B-A3B-GGUF";
-/// The revision the sizes below are of.
-const revision = "85a51187d937d87d799be9a10fa30732ee31432c";
-const tower = "mmproj-F16.gguf";
-const tower_bytes = 899283200;
+const Source = struct {
+    repo: []const u8,
+    /// The revision the sizes below are of.
+    revision: []const u8,
+    tower: []const u8,
+    tower_bytes: u64,
+    /// When set, every pack from this source shares one PLE n-gram table at this repo-relative path and stores its
+    /// first shard at the repo root instead of under `<name>/`.
+    shared_ple: ?[]const u8 = null,
+};
+
+const unsloth = Source{
+    .repo = "unsloth/Qwen4-35B-A3B-GGUF",
+    .revision = "85a51187d937d87d799be9a10fa30732ee31432c",
+    .tower = "mmproj-F16.gguf",
+    .tower_bytes = 899283200,
+};
+
+const gsq_rco = Source{
+    .repo = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+    .revision = "97be0ad8caca2bdc547333da095d8551bc8019c2",
+    .tower = "mmproj-Qwen4-35B-A3B-BF16.gguf",
+    .tower_bytes = 902822048,
+    .shared_ple = "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+};
+
 /// What the GPU holds besides a pack's weights: the vision tower, and the agent's buffers at the default context
 /// (9 GB of them on an M5 Ultra).
-const reserve = tower_bytes + (9 << 30);
+const reserve: u64 = @max(unsloth.tower_bytes, gsq_rco.tower_bytes) + (@as(u64, 9) << 30);
 /// The last pack the downloader suggests: the ones after it are larger and no better.
 const best = "Q8_0";
 
-/// A directory of the repo and its shards' bytes, the last of them the n-gram table: that one is read from disk as
-/// it is needed, the others the GPU holds.
+/// A pack and its shards' bytes, the last of them the n-gram table: that one is read from disk as it is needed,
+/// the others the GPU holds.
 const Pack = struct {
+    source: *const Source = &unsloth,
     name: []const u8,
     shards: []const u64,
 
@@ -53,6 +76,10 @@ const packs = [_]Pack{
     .{ .name = "Q8_0", .shards = &.{ 38232743776, 21760487616 } },
     .{ .name = "UD-Q8_K_XL", .shards = &.{ 40530169952, 21760487616 } },
     .{ .name = "BF16", .shards = &.{ 36113704416, 35736365888, 40960917696 } },
+    .{ .source = &gsq_rco, .name = "GSQ-RCO-IQ2_S", .shards = &.{ 13386391840, 21760487616 } },
+    .{ .source = &gsq_rco, .name = "GSQ-RCO-Q2_K_XL", .shards = &.{ 14462927136, 21760487616 } },
+    .{ .source = &gsq_rco, .name = "GSQ-RCO-IQ3_XXS", .shards = &.{ 15537914144, 21760487616 } },
+    .{ .source = &gsq_rco, .name = "GSQ-RCO-IQ3_S", .shards = &.{ 16613949728, 21760487616 } },
 };
 
 /// Where packs are kept, under the home directory: Mote's own, mlx-serve's, Hugging Face's cache, and LM Studio's.
@@ -101,6 +128,7 @@ const Scan = struct {
             const name = std.mem.sliceTo(&entry.name, 0);
             // A file is a pack's first shard, or all of it; a folder (or a link to one) may hold some.
             const pack = std.mem.endsWith(u8, name, ".gguf") and !std.mem.startsWith(u8, name, "mmproj") and
+                std.mem.indexOf(u8, name, "-ngram-") == null and
                 (std.mem.indexOf(u8, name, "-of-") == null or std.mem.indexOf(u8, name, "-00001-of-") != null);
             const folder = !std.mem.endsWith(u8, name, ".gguf") and deeper > 0 and (entry.type == c.DT.DIR or entry.type == c.DT.LNK);
             if (name[0] == '.' or !(pack or folder)) continue;
@@ -131,16 +159,18 @@ const Scan = struct {
     }
 };
 
-/// Lists unsloth's packs against what the GPU can hold, and fetches the one chosen into ~/.mote/models.
+/// Lists unsloth's and ISTA-DASLab's GSQ-RCO packs against what the GPU can hold, and fetches the one chosen into
+/// ~/.mote/models (including vision mmproj, embedded MTP weights, and PLE n-gram table on disk).
 fn download(gpa: std.mem.Allocator, home: []const u8, budget: u64) ![]const u8 {
-    os.out("No Qwen4-35B-A3B pack on this Mac. These are unsloth's (huggingface.co/{s});\nthis Mac's GPU can hold {d} GB.\n\n", .{ repo, budget >> 30 });
+    os.out("No Qwen4-35B-A3B pack on this Mac. Available packs from huggingface.co/{s}\nand huggingface.co/{s}; this Mac's GPU can hold {d} GB.\n\n", .{ unsloth.repo, gsq_rco.repo, budget >> 30 });
     var suggested: ?usize = null;
     for (packs, 1..) |pack, number| {
-        var bytes: u64 = tower_bytes;
+        var bytes: u64 = pack.source.tower_bytes;
         for (pack.shards) |shard| bytes += shard;
-        const fits = pack.weights() + reserve <= budget;
-        if (fits and (suggested == null or !std.mem.eql(u8, packs[suggested.? - 1].name, best))) suggested = number;
-        os.out("  {d:>2}  {s:<11} {d:>4} GB   {s}\n", .{ number, pack.name, (bytes + (1 << 29)) >> 30, if (fits) "fits" else "does not fit" });
+        const w = pack.weights();
+        const fits = w + reserve <= budget;
+        if (fits and (suggested == null or (w > packs[suggested.? - 1].weights() and !std.mem.eql(u8, packs[suggested.? - 1].name, best)))) suggested = number;
+        os.out("  {d:>2}  {s:<16} {d:>3} GB disk ({d:>2} GB GPU)   {s}\n", .{ number, pack.name, (bytes + (1 << 29)) >> 30, (w + (1 << 29)) >> 30, if (fits) "fits" else "does not fit" });
     }
     if (c.isatty(0) == 0) {
         os.out("\nName a model, or run mote in a terminal to download one.\n", .{});
@@ -156,12 +186,17 @@ fn download(gpa: std.mem.Allocator, home: []const u8, budget: u64) ![]const u8 {
         if (number >= 1 and number <= packs.len) break packs[number - 1];
     };
 
-    const dir = try std.fmt.allocPrintSentinel(gpa, "{s}/.mote/models/{s}", .{ home, repo }, 0);
-    // The tower first: the pack is found on the next start once its last shard is here.
+    const src = pack.source;
+    const dir = try std.fmt.allocPrintSentinel(gpa, "{s}/.mote/models/{s}", .{ home, src.repo }, 0);
+    // The tower first, the PLE n-gram table last: the pack is found on the next start once its last shard is here.
     var files: std.ArrayList(File) = .empty;
-    try files.append(gpa, .{ .name = tower, .bytes = tower_bytes });
+    try files.append(gpa, .{ .name = src.tower, .bytes = src.tower_bytes });
     for (pack.shards, 1..) |bytes, shard| {
-        try files.append(gpa, .{ .name = try std.fmt.allocPrint(gpa, "{s}/Qwen4-35B-A3B-{s}-{d:0>5}-of-{d:0>5}.gguf", .{ pack.name, pack.name, shard, pack.shards.len }), .bytes = bytes });
+        const name = if (src.shared_ple) |ple_name|
+            if (shard == pack.shards.len) ple_name else try std.fmt.allocPrint(gpa, "Qwen4-35B-A3B-{s}-{d:0>5}-of-{d:0>5}.gguf", .{ pack.name, shard, pack.shards.len })
+        else
+            try std.fmt.allocPrint(gpa, "{s}/Qwen4-35B-A3B-{s}-{d:0>5}-of-{d:0>5}.gguf", .{ pack.name, pack.name, shard, pack.shards.len });
+        try files.append(gpa, .{ .name = name, .bytes = bytes });
     }
     var missing: u64 = 0;
     for (files.items) |*file| {
@@ -169,7 +204,7 @@ fn download(gpa: std.mem.Allocator, home: []const u8, budget: u64) ![]const u8 {
         file.part = try std.fmt.allocPrintSentinel(gpa, "{s}.part", .{file.path}, 0);
         if (size(file.path) != file.bytes) missing += file.bytes - @min(file.bytes, size(file.part) orelse 0);
     }
-    os.makeDirs(files.items[1].path);
+    for (files.items) |file| os.makeDirs(file.path);
     var disk: Statfs = undefined;
     if (statfs(dir, &disk) == 0 and disk.bavail * disk.bsize < missing) {
         os.out("{s} has {d} GB free and the pack needs {d} GB: make room, or make ~/.mote/models a link to a larger disk.\n", .{ dir, disk.bavail * disk.bsize >> 30, (missing + (1 << 29)) >> 30 });
@@ -180,7 +215,7 @@ fn download(gpa: std.mem.Allocator, home: []const u8, budget: u64) ![]const u8 {
         os.out("\n{s}, {d:.1} GB\n", .{ file.name, @as(f64, @floatFromInt(file.bytes)) / (1 << 30) });
         if ((size(file.part) orelse 0) > file.bytes) _ = c.unlink(file.part);
         if (size(file.part) != file.bytes) {
-            const url = try std.fmt.allocPrintSentinel(gpa, "https://huggingface.co/{s}/resolve/{s}/{s}", .{ repo, revision, file.name }, 0);
+            const url = try std.fmt.allocPrintSentinel(gpa, "https://huggingface.co/{s}/resolve/{s}/{s}", .{ src.repo, src.revision, file.name }, 0);
             // curl goes on where a part ends, and shows how far it is and how long it has to go.
             const argv = [_:null]?[*:0]const u8{ "curl", "--fail", "--location", "--continue-at", "-", "--output", file.part, url };
             const pid = c.fork();

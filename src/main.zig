@@ -23,11 +23,12 @@ const out = os.out;
 const default_ctx = 131072;
 
 const usage =
-    \\usage: mote [model.gguf] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--no-agent [--port N]]
+    \\usage: mote [model.gguf] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-agent [--port N]]
     \\         a coding agent in this terminal, on Qwen4-35B-A3B: it reads, writes and edits files and runs commands
     \\         --no-agent: the OpenAI chat completions API instead, on port 8080 unless --port says otherwise
-    \\         without a model: the best pack found on this Mac, or one of unsloth's, downloaded
+    \\         without a model: the best pack found on this Mac, or one of unsloth's or ISTA-DASLab's GSQ-RCO, downloaded
     \\         images need the model's vision tower: --mmproj, or an mmproj*.gguf beside the model or a directory up
+    \\         --ple: optional override for a separate n-gram table (auto-resolved from ngram/Qwen4-35B-A3B-ngram-*.gguf)
     \\       mote dump <model.gguf>          list metadata and tensors
     \\       mote selftest <model.gguf> <oracle.json>   tokenizer and chat rendering against the reference ids
     \\       mote weights <model.gguf>       serve dequantized rows on stdin/stdout (tests/vision.py)
@@ -64,6 +65,7 @@ pub fn main(init: std.process.Init) !void {
     var port: u16 = 8080;
     var in_agent = true;
     var mmproj: ?[]const u8 = null;
+    var ple: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.items.len) : (i += 1) {
         const arg = args.items[i];
@@ -84,15 +86,17 @@ pub fn main(init: std.process.Init) !void {
                 ctx = try std.fmt.parseInt(usize, args.items[i], 10);
             } else if (std.mem.eql(u8, arg, "--mmproj")) {
                 mmproj = args.items[i];
+            } else if (std.mem.eql(u8, arg, "--ple")) {
+                ple = args.items[i];
             } else return out("{s}", .{usage});
         }
     }
-    return serve(gpa, path, if (in_agent) null else port, ctx, mtp, vision_on, mmproj);
+    return serve(gpa, path, if (in_agent) null else port, ctx, mtp, vision_on, mmproj, ple);
 }
 
 /// The model at `named`, or the one models.zig picks, as the agent's or behind the API on `port`. `mmproj`: its
-/// vision tower, else one found near it serves.
-fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: usize, mtp: bool, vision_on: bool, mmproj: ?[]const u8) !void {
+/// vision tower, else one found near it serves. `ple`: optional n-gram table GGUF override.
+fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: usize, mtp: bool, vision_on: bool, mmproj: ?[]const u8, ple: ?[]const u8) !void {
     const path = named orelse try models.pick(gpa);
     // The pack's name: its first file's, less the shard count and the extension.
     var pack = std.fs.path.stem(path);
@@ -104,7 +108,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: usize, mtp
     loading.start(pack);
     errdefer loading.stop();
     const t0 = os.nowNs();
-    const md = try model.Model.load(gpa, path, ctx, mtp);
+    const md = try model.Model.load(gpa, path, ctx, mtp, ple);
     try md.warm();
     const f = &md.file;
     const tok = try tokenizer.Tokenizer.init(gpa, f);
@@ -298,7 +302,7 @@ fn logits(gpa: std.mem.Allocator, path: []const u8, ids_path: []const u8, rows: 
     var words = std.mem.tokenizeAny(u8, try os.readFile(gpa, ids_path), " ,\n\t");
     while (words.next()) |w| try ids.append(gpa, try std.fmt.parseInt(u32, w, 10));
     var t0 = os.nowNs();
-    const md = try model.Model.load(gpa, path, ids.items.len, drafts);
+    const md = try model.Model.load(gpa, path, ids.items.len, drafts, null);
     var st = try model.State.init(md);
     std.debug.print("load {d:.0} ms\n", .{os.msSince(t0)});
     const chunks = rows > model.max_rows;
