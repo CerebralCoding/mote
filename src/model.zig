@@ -42,6 +42,9 @@ const max_heads = 64;
 extern "c" fn dispatch_apply_f(iterations: usize, queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void;
 /// Threads of the kernels that reduce a whole vector in one threadgroup.
 const wide = 1024;
+/// Steps of a forward committed on their own, first: the GPU runs them while the CPU encodes the rest, which takes
+/// about as long (32 to 48 measured best on an M5 Ultra, 0.25 ms a decode step less).
+const early_steps = 32;
 
 /// Where a token is for rope, on the three axes its frequencies take by turns: time, height, width. A text token is
 /// at one place on all three, one past everything before it; an image's tokens share a time and spread over the
@@ -315,7 +318,40 @@ const Step = struct {
     /// The grid axis that counts the forward's rows, `per` of them a threadgroup: fewer rows dispatch fewer groups.
     /// `mul` grid rows a row (an MoE's pairs), and `plus` groups beyond those.
     rows: ?struct { axis: u8, per: usize, mul: usize = 1, plus: usize = 0 } = null,
+    /// It waits for the steps before it (`markWaits`); the others run alongside those since the last that waited.
+    wait: bool = false,
+
+    /// Whether its kernel may write the buffer of `bind`: its pipeline's reflection has the buffer not `const`.
+    fn writes(step: *const Step, bind: Bind) bool {
+        return step.launch.pipeline.writes >> @intCast(bind.index) & 1 != 0;
+    }
 };
+
+/// Sets `wait` on each step that reads a buffer a step since the last waiting one wrote, or writes one such a step
+/// read or wrote: a buffer whatever the offset, and a slot of the state for the running conversation's.
+fn markWaits(steps: []Step) void {
+    const key = struct {
+        fn key(bind: Bind) usize {
+            return switch (bind.src) {
+                .fixed => |b| @intFromPtr(b.id),
+                .slot => |s| @intFromEnum(s) + 1,
+            };
+        }
+    }.key;
+    var seen: [64]struct { buf: usize, wrote: bool } = undefined;
+    var n: usize = 0;
+    for (steps) |*step| {
+        step.wait = n + step.binds.len > seen.len;
+        for (step.binds) |bind| {
+            for (seen[0..n]) |s| step.wait = step.wait or (s.buf == key(bind) and (s.wrote or step.writes(bind)));
+        }
+        if (step.wait) n = 0;
+        for (step.binds) |bind| {
+            seen[n] = .{ .buf = key(bind), .wrote = step.writes(bind) };
+            n += 1;
+        }
+    }
+}
 
 /// Bytes [start, end) of a shard, and where they are held.
 const Window = struct { shard: u32, start: usize, end: usize, buf: Buf };
@@ -690,6 +726,8 @@ pub const Model = struct {
         small: bool = false,
         /// The streams a hyper-connection reads, if not the scratch's `h`.
         h: ?Buf = null,
+        /// The last block was a row family's MoE, whose output the next `streams` sums from its parts.
+        moe_y: bool = false,
         steps: std.ArrayList(Step) = .empty,
         /// "blk.<layer>." while a block is being built.
         prefix: []const u8 = "",
@@ -870,13 +908,21 @@ pub const Model = struct {
         fn streams(b: *Builder, add_y: bool, norm: ?Bind) !void {
             const hp = b.md.hp;
             const s = &b.md.scratch;
-            var binds: [5]Bind = undefined;
+            const moe_y = b.moe_y;
+            std.debug.assert(add_y or !moe_y);
+            b.moe_y = false;
+            var binds: [7]Bind = undefined;
             var nb: usize = 1;
             binds[0] = fx(0, b.h orelse s.h);
             if (add_y) {
-                binds[1] = fx(1, s.y);
+                binds[1] = fx(1, if (moe_y) s.ex_out else s.y);
                 binds[2] = fx(2, s.low);
                 nb = 3;
+            }
+            if (moe_y) {
+                binds[nb] = fx(5, s.sh_out);
+                binds[nb + 1] = fx(6, s.shared_gate);
+                nb += 2;
             }
             if (norm) |nw| {
                 binds[nb] = nw;
@@ -887,6 +933,7 @@ pub const Model = struct {
             try b.kernel("hc", &.{
                 mac("DIM", hp.dim),                mac("HC", hp.hc), mac("ADD", @intFromBool(add_y)), mac("NORM", @intFromBool(norm != null)),
                 mac("XS", hp.low + hp.hc), mac("LOW", hp.low), mac("HALF", @intFromBool(b.m > max_rows)), mac("THREADS", threads),
+                mac("MOE", @intFromBool(moe_y)),   mac("PICKS", hp.picks),
             }, .{ hp.hc, 0, 1 }, .{ threads, 1, 1 }, binds[0..nb]);
         }
 
@@ -898,7 +945,15 @@ pub const Model = struct {
             const conv_state = state + 4 * hp.nv * hp.dk * hp.dk;
             const ch = (2 * hp.nk + hp.nv) * hp.dk;
             const qkvz = try b.w("attn_qkv_gate.weight");
-            try b.linear(qkvz, s.x, s.qkvz, .{ .half_out = true });
+            const slot = [_]Macro{ mac("SLOTS", b.slots), mac("SLOT", hp.gdnState() / 4) };
+            // The row family's conv is its projection's last step, a dispatch less, where a matvec instance holds
+            // every token of a row: not on M1 / M2, whose matvecs split the tokens.
+            const conv_in_matvec = b.m <= max_rows and md.dev.dynamicCaching();
+            if (conv_in_matvec) {
+                try b.add(qkvz.leaf, try md.ker.matvec(.{ .ty = qkvz.ty, .k = qkvz.k, .n = qkvz.rows, .m = b.m, .act = .conv, .conv = .{ .ch = ch, .taps = hp.taps, .slots = b.slots, .slot = hp.gdnState() / 4 } }), &.{
+                    .{ .index = 0, .src = .{ .fixed = qkvz.buf }, .off = qkvz.off }, fx(1, s.x), fx(2, s.qkvz), try b.param(3, "ssm_conv1d.weight"), sl(4, .gdn, conv_state), fx(5, b.ctl),
+                });
+            } else try b.linear(qkvz, s.x, s.qkvz, .{ .half_out = true });
             try b.linear(try b.w("ssm_beta_alpha.weight"), s.x, s.ba, .{});
             if (b.m > max_rows) {
                 // Rows in parallel up to the recurrence, which takes them `gdn_block` at a time.
@@ -912,8 +967,7 @@ pub const Model = struct {
                 try b.kernel("gdn_gate", &macros, .{ hp.nv, 0, 1 }, .{ hp.dk, 1, 1 }, &.{ fx(0, s.gdn_out), fx(1, s.qkvz), try b.param(2, "ssm_norm.weight"), fx(3, b.ctl), fx(4, s.ah) });
                 return b.linear(try b.w("ssm_out.weight"), s.ah, s.y, .{ .halfs = true });
             }
-            const slot = [_]Macro{ mac("SLOTS", b.slots), mac("SLOT", hp.gdnState() / 4) };
-            try b.kernel("gdn_conv", &([_]Macro{ mac("CH", ch), mac("TAPS", hp.taps), mac("XS", qkvz.rows) } ++ slot), .{ (ch + 63) / 64, 1, 1 }, .{ 64, 1, 1 }, &.{
+            if (!conv_in_matvec) try b.kernel("gdn_conv", &([_]Macro{ mac("CH", ch), mac("TAPS", hp.taps), mac("XS", qkvz.rows) } ++ slot), .{ (ch + 63) / 64, 1, 1 }, .{ 64, 1, 1 }, &.{
                 fx(0, s.qkvz), try b.param(1, "ssm_conv1d.weight"), sl(2, .gdn, conv_state), fx(3, b.ctl),
             });
             const gdn_lanes: usize = @min(4, wide / hp.dk);
@@ -942,31 +996,30 @@ pub const Model = struct {
                 mac("SCAP", md.ctx / hp.compress), mac("BUDGET", hp.budget), mac("RATIO", hp.compress), mac("KEYS", @intFromBool(keys)),
             };
             // QSA: every token's indexer key joins the history; past the budget, each row picks the blocks it attends.
+            // The projections first, then their norms and rope, so that each of the two runs side by side.
             try b.linear(try b.w("indexer.k_proj.weight"), s.x, s.ik, .{});
             if (!keys) {
                 const from = b.steps.items.len;
                 try b.linear(try b.w("indexer.q_proj.weight"), s.x, s.iq, .{});
                 for (b.steps.items[from..]) |*step| step.when = .sparse;
-            }
-            try b.kernel("qsa_prep", &qsa, .{ if (keys) 1 else hp.idx_heads + 1, 0, 1 }, .{ hp.idx_dim, 1, 1 }, &.{
-                fx(0, s.iq),     fx(1, s.ik),          try b.param(2, "indexer.q_norm.weight"), try b.param(3, "indexer.k_norm.weight"),
-                fx(4, s.idx_q), sl(5, .idx_k, idx), sl(6, .idx_b, idx),                     fx(7, b.ctl),
-            });
-            if (!keys) {
-                try b.kernel("qsa_score", &qsa, .{ 1, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.idx_q), sl(1, .idx_b, idx), fx(2, s.scores), fx(3, b.ctl) });
-                b.last().when = .per_block;
-                try b.kernel("qsa_select", &qsa, .{ 0, 1, 1 }, .{ 256, 1, 1 }, &.{ fx(0, s.scores), fx(1, s.sel), fx(2, b.ctl) });
-                b.last().when = .sparse;
                 try b.linear(try b.w("attn_q.weight"), s.x, s.qg, .{});
             }
             try b.linear(try b.w("attn_k.weight"), s.x, s.k_raw, .{});
             try b.linear(try b.w("attn_v.weight"), s.x, s.v_raw, .{});
+            try b.kernel("qsa_prep", &qsa, .{ if (keys) 1 else hp.idx_heads + 1, 0, 1 }, .{ hp.idx_dim, 1, 1 }, &.{
+                fx(0, s.iq),     fx(1, s.ik),          try b.param(2, "indexer.q_norm.weight"), try b.param(3, "indexer.k_norm.weight"),
+                fx(4, s.idx_q), sl(5, .idx_k, idx), sl(6, .idx_b, idx),                     fx(7, b.ctl),
+            });
             try b.kernel("attn_prep", &macros, .{ if (keys) 2 * hp.kv else hp.heads + 2 * hp.kv, 0, 1 }, .{ hp.hd, 1, 1 }, &.{
                 fx(0, s.qg),                             fx(1, s.k_raw), fx(2, s.v_raw),          try b.param(3, "attn_q_norm.weight"),
                 try b.param(4, "attn_k_norm.weight"), fx(5, if (b.m > max_rows) s.ah else s.q), sl(6, .kv_k, cache), sl(7, .kv_v, cache),
                 fx(8, b.ctl),
             });
             if (keys) return;
+            try b.kernel("qsa_score", &qsa, .{ 1, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.idx_q), sl(1, .idx_b, idx), fx(2, s.scores), fx(3, b.ctl) });
+            b.last().when = .per_block;
+            try b.kernel("qsa_select", &qsa, .{ 0, 1, 1 }, .{ 256, 1, 1 }, &.{ fx(0, s.scores), fx(1, s.sel), fx(2, b.ctl) });
+            b.last().when = .sparse;
             if (b.m > max_rows) {
                 // Scores, softmax and output in one pass: queries in and output out as halfs.
                 const binds = [_]Bind{ fx(0, s.ah), sl(1, .kv_k, cache), sl(2, .kv_v, cache), fx(3, s.qg), fx(4, s.attn_out), fx(5, b.ctl), fx(6, s.sel) };
@@ -1013,7 +1066,12 @@ pub const Model = struct {
                 try b.swiglu(try b.w("ffn_gate_exps.weight"), try b.w("ffn_up_exps.weight"), s.x, s.ex_gate, s.ex_hidden, true);
                 try b.linear(try b.w("ffn_down_exps.weight"), s.ex_hidden, s.ex_out, .{ .picks = true, .own_rows = true, .act = .weigh });
             }
-            try b.kernel("moe_sum", &.{ mac("DIM", hp.dim), mac("PICKS", hp.picks), mac("HALF", @intFromBool(b.m > max_rows)) }, .{ (hp.dim / 4 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{
+            // The row family's sum is the next `streams`'s, as it adds it into the streams: a dispatch less.
+            if (b.m <= max_rows) {
+                b.moe_y = true;
+                return;
+            }
+            try b.kernel("moe_sum", &.{ mac("DIM", hp.dim), mac("PICKS", hp.picks) }, .{ (hp.dim / 4 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{
                 fx(0, s.ex_out), fx(1, s.sh_out), fx(2, s.shared_gate), fx(3, s.y),
             });
         }
@@ -1176,6 +1234,7 @@ pub const Model = struct {
             b.ctl = md.head_ctl;
             b.prefix = try std.fmt.bufPrint(&prefix, "blk.{d}.", .{hp.layers});
             try b.head(true, if (which == .draft) sl(2, .hist, last) else fx(2, s.h));
+            markWaits(b.steps.items);
             md.programs[@intFromEnum(which)] = try b.steps.toOwnedSlice(md.gpa);
             return md.programs[@intFromEnum(which)].?;
         }
@@ -1218,6 +1277,7 @@ pub const Model = struct {
             b.prefix = try std.fmt.bufPrint(&prefix, "blk.{d}.", .{hp.layers});
             try b.head(false, sl(2, .hist, last));
         }
+        markWaits(b.steps.items);
         md.programs[@intFromEnum(which)] = try b.steps.toOwnedSlice(md.gpa);
         return md.programs[@intFromEnum(which)].?;
     }
@@ -1352,8 +1412,17 @@ pub const Model = struct {
 
         const pool = metal.Pool.open();
         defer pool.close();
-        var cmds = md.dev.commands();
-        for (steps) |step| {
+        var cmds = md.dev.concurrent();
+        // A step skipped is a dispatch less, not a barrier less: the next one waits in its place.
+        var wait = false;
+        var first: ?metal.Commands = null;
+        for (steps, 0..) |step, i| {
+            if (i == early_steps and md.profile == null) {
+                cmds.commit();
+                first = cmds;
+                cmds = md.dev.concurrent();
+            }
+            wait = wait or step.wait;
             var groups = step.launch.groups;
             if (step.when == .logits) {
                 if (!logits) continue;
@@ -1368,6 +1437,8 @@ pub const Model = struct {
                 .fixed => |buf| buf,
                 .slot => |field| st.buf(field),
             }, bind.off, bind.index);
+            if (wait) cmds.barrier();
+            wait = false;
             cmds.dispatch(groups, step.launch.group);
             if (md.profile) |*tables| {
                 cmds.commit();
@@ -1375,10 +1446,11 @@ pub const Model = struct {
                 const timing = try tables[@intFromEnum(which)].getOrPutValue(md.gpa, step.name, .{});
                 timing.value_ptr.seconds += cmds.gpuSeconds();
                 timing.value_ptr.calls += 1;
-                cmds = md.dev.commands();
+                cmds = md.dev.concurrent();
             }
         }
         cmds.commit();
+        if (first) |f| try f.wait();
         try cmds.wait();
         md.forwards[@intFromEnum(which)] += 1;
     }

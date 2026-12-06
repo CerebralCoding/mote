@@ -13,8 +13,14 @@ extern "objc" fn objc_autoreleasePoolPush() ?*anyopaque;
 extern "objc" fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
 extern "Metal" fn MTLCreateSystemDefaultDevice() Id;
 
-/// `[target sel:args...]` returning `R`.
-pub fn msg(comptime R: type, target: Id, sel: [*:0]const u8, args: anytype) R {
+/// `[target sel:args...]` returning `R`. The selector is looked up once: a forward sends thousands.
+pub fn msg(comptime R: type, target: Id, comptime sel: [:0]const u8, args: anytype) R {
+    // A type per selector: it captures `sel`, so Zig does not share it between them.
+    const S = struct {
+        const name = sel;
+        var id: Sel = null;
+    };
+    if (S.id == null) S.id = sel_registerName(S.name);
     const A = @TypeOf(args);
     const t = @typeInfo(A).@"struct".field_types;
     const F = switch (t.len) {
@@ -27,7 +33,7 @@ pub fn msg(comptime R: type, target: Id, sel: [*:0]const u8, args: anytype) R {
         else => @compileError("msg: too many arguments"),
     };
     const fp: F = @ptrCast(&objc_msgSend);
-    return @call(.auto, fp, .{ target, sel_registerName(sel) } ++ args);
+    return @call(.auto, fp, .{ target, S.id } ++ args);
 }
 
 pub fn retain(o: Id) Id {
@@ -189,11 +195,20 @@ pub const Device = struct {
         const func = msg(Id, lib, "newFunctionWithName:", .{nsString(function)}) orelse return error.KernelFunctionMissing;
         defer release(func);
         var err: Id = null;
-        const p = msg(Id, self.dev, "newComputePipelineStateWithFunction:error:", .{ func, &err }) orelse {
+        var info: Id = null;
+        // MTLPipelineOptionBindingInfo: the reflection says which buffers the function may write.
+        const p = msg(Id, self.dev, "newComputePipelineStateWithFunction:options:reflection:error:", .{ func, @as(usize, 1), &info, &err }) orelse {
             std.debug.print("pipeline {s}: {s}\n", .{ function, utf8(msg(Id, err, "localizedDescription", .{})) });
             return error.PipelineFailed;
         };
-        return .{ .id = p };
+        var writes: u32 = 0;
+        const bindings = msg(Id, info, "bindings", .{});
+        for (0..msg(usize, bindings, "count", .{})) |i| {
+            const b = msg(Id, bindings, "objectAtIndex:", .{i});
+            // MTLBindingTypeBuffer, and an access other than MTLBindingAccessReadOnly: a `device` (not `const`) buffer.
+            if (msg(isize, b, "type", .{}) == 0 and msg(isize, b, "access", .{}) != 0) writes |= @as(u32, 1) << @intCast(msg(usize, b, "index", .{}));
+        }
+        return .{ .id = p, .writes = writes };
     }
 
     /// `len` bytes of `to` at `to_at` = those of `from` at `from_at` (elsewhere, if in one buffer), on the GPU: tens
@@ -208,7 +223,7 @@ pub const Device = struct {
     }
 
     /// One blit, waited for.
-    fn blit(self: Device, sel: [*:0]const u8, args: anytype) void {
+    fn blit(self: Device, comptime sel: [:0]const u8, args: anytype) void {
         const pool = Pool.open();
         defer pool.close();
         const cb = msg(Id, self.queue, "commandBuffer", .{});
@@ -222,6 +237,12 @@ pub const Device = struct {
     pub fn commands(self: Device) Commands {
         const cb = msg(Id, self.queue, "commandBuffer", .{});
         return .{ .cb = cb, .enc = msg(Id, cb, "computeCommandEncoder", .{}) };
+    }
+
+    /// `commands` whose dispatches may run alongside each other: those that must wait call `barrier` first.
+    pub fn concurrent(self: Device) Commands {
+        const cb = msg(Id, self.queue, "commandBuffer", .{});
+        return .{ .cb = cb, .enc = msg(Id, cb, "computeCommandEncoderWithDispatchType:", .{@as(usize, 1)}) };
     }
 };
 
@@ -254,6 +275,8 @@ pub const Buffer = struct {
 
 pub const Pipeline = struct {
     id: Id,
+    /// The buffer indices its function may write, a bit each.
+    writes: u32 = 0,
 
     pub fn maxThreads(self: Pipeline) usize {
         return msg(usize, self.id, "maxTotalThreadsPerThreadgroup", .{});
@@ -283,6 +306,11 @@ pub const Commands = struct {
             Size{ .w = groups[0], .h = groups[1], .d = groups[2] },
             Size{ .w = group[0], .h = group[1], .d = group[2] },
         });
+    }
+
+    /// In a `concurrent` encoder: the dispatches after this one wait for those before it and see their writes.
+    pub fn barrier(self: Commands) void {
+        msg(void, self.enc, "memoryBarrierWithScope:", .{@as(usize, 1)}); // MTLBarrierScopeBuffers
     }
 
     pub fn launch(self: Commands, l: anytype) void {

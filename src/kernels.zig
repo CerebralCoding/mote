@@ -23,9 +23,13 @@ const GATHER_RPT = 4;
 const GATHER_SIMDGROUPS = 8;
 const GATHER_SIMDGROUPS_SIMD = 2;
 
-/// What a matvec does to a dot product before storing it (kernels/matvec.metal ACT). From `bias` on: the vision
-/// tower's, which only `gemm` knows.
-pub const Act = enum(u8) { none, hc, swiglu, weigh, bias, gelu, gelu_erf, bias_add };
+/// What a matvec does to a dot product before storing it (kernels/matvec.metal ACT). `bias` to `bias_add`: the
+/// vision tower's, which only `gemm` knows. `conv`: GatedDeltaNet's conv (`Mat.conv`), which only the matvec does.
+pub const Act = enum(u8) { none, hc, swiglu, weigh, bias, gelu, gelu_erf, bias_add, conv };
+
+/// GatedDeltaNet's causal conv at the end of its projection's matvec: the channels it takes (the first rows), its
+/// taps, and the state's slots and floats a slot.
+pub const Conv = struct { ch: usize, taps: usize, slots: usize, slot: usize };
 
 /// The chunk family's tile (kernels/gemm.metal): rows by outputs a threadgroup of the matrix units takes, and its
 /// simdgroups. 64 x 64 over 4 measured best on an M5 Ultra (58 T multiply-adds a second; 32 x 32 over 1: 50 T).
@@ -60,6 +64,8 @@ pub const Mat = struct {
     own_rows: bool = false,
     /// A SwiGLU's gate with its other half, a second weight of the same type and shape.
     pair: bool = false,
+    /// `.conv`: its shape. Buffers 3 the conv's weights, 4 its state, 5 the control block.
+    conv: ?Conv = null,
 };
 
 /// Whether a K-quant's units, wider than 32 weights, would leave lanes of a simdgroup idle on rows this short:
@@ -179,6 +185,14 @@ pub const Kernels = struct {
             .{ .name = "COAL_K", .value = @intFromBool(coal_k) },
         });
         if (ksg > 1) try macros.append(self.gpa, .{ .name = "KSG", .value = @intCast(ksg) });
+        if (o.conv) |c| {
+            // A lane must hold every token of a channel.
+            std.debug.assert(o.act == .conv and !split_m and !coal_k);
+            try macros.appendSlice(self.gpa, &.{
+                .{ .name = "CH", .value = @intCast(c.ch) },       .{ .name = "TAPS", .value = @intCast(c.taps) },
+                .{ .name = "SLOTS", .value = @intCast(c.slots) }, .{ .name = "SLOT", .value = @intCast(c.slot) },
+            });
+        }
         if (o.os != 0) try macros.append(self.gpa, .{ .name = "OS", .value = @intCast(o.os) });
         if (!coal_k and wantsSlices(unit, o.k)) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
         const p = try self.get("matvec", macros.items);

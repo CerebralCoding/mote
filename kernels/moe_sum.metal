@@ -1,14 +1,9 @@
-// An MoE block's output: y[m] = the PICKS expert outputs (already times their routing weights) + the shared
-// expert's times its gate, four outputs a thread. Macros: DIM, PICKS, and HALF: the expert outputs are halfs.
+// A chunk's MoE block output: y[m] = the PICKS expert outputs (halfs, already times their routing weights) + the
+// shared expert's times its gate, four outputs a thread. The row family sums in kernels/hc.metal (MOE) instead.
+// Macros: DIM, PICKS.
 #include "model.h"
 
-#if HALF
-typedef half4 Ex;
-#else
-typedef float4 Ex;
-#endif
-
-kernel void moe_sum(const device Ex *experts [[buffer(0)]], const device float4 *shared [[buffer(1)]],
+kernel void moe_sum(const device half4 *experts [[buffer(0)]], const device float4 *shared [[buffer(1)]],
                     const device float *shared_gate [[buffer(2)]], device float4 *y [[buffer(3)]],
                     uint3 t [[thread_position_in_grid]]) {
     const uint i = t.x;

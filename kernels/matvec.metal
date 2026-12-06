@@ -3,7 +3,10 @@
 //   OS     floats between rows of out (default N: they may sit in wider rows)
 //   ACT    0 nothing; 1 the hyper-connection's low-rank output: silu(v / HC) on rows below LOW, the stream
 //          injection weights 2 sigmoid(v / HC) on the rest; 2 SwiGLU's second half: silu(gate) * v with `gate` the
-//          same rows of another projection; 3 (picks only) times the pick's routing weight
+//          same rows of another projection; 3 (picks only) times the pick's routing weight; 8 GatedDeltaNet's
+//          causal conv (kernels/gdn_conv.metal) on the CH rows below the gate's, over the ctl->n tokens: a lane holds
+//          a channel's every token, so it carries the channel's conv state, `cs` (TAPS - 1 inputs a channel, a slot
+//          SLOT floats after another), on its own. Not with SPLIT_M.
 //   PICKS  0: one weight, M activation rows through one decode of it. Else the bank of an MoE: instance z is pick
 //          z % PICKS of token z / PICKS, its weight rows start at expert pick[z].id; XDIV says how many picks share
 //          an activation row (PICKS: the token's row; 1: a row per pick).
@@ -46,6 +49,8 @@ kernel void matvec(const device uint8_t *w [[buffer(0)]], const device float *x 
                    const device uint8_t *up [[buffer(3)]],
 #elif ACT == 2
                    const device float *gate [[buffer(3)]],
+#elif ACT == 8
+                   const device float *cw [[buffer(3)]], device float *cs [[buffer(4)]], const device Ctl *ctl [[buffer(5)]],
 #endif
 #if PICKS
                    const device Pick *pick [[buffer(4)]],
@@ -65,6 +70,24 @@ kernel void matvec(const device uint8_t *w [[buffer(0)]], const device float *x 
     for (uint r = 0; r < RPT; r += 1 + PAIR) {
         const uint row = MV_ROW(r);
         if (row >= N) break;
+#if ACT == 8
+        if (row < CH) {
+            float s[TAPS];
+            for (uint k = 0; k < TAPS - 1; k++) s[k] = cs[size_t(ctl->cur) * SLOT + row * (TAPS - 1) + k];
+            for (uint m = 0; m < MV_ROWS; m++) {
+                if (m >= ctl->n) break;
+                s[TAPS - 1] = sum[r][m];
+                float v = 0;
+                for (uint k = 0; k < TAPS; k++) v += cw[row * TAPS + k] * s[k];
+                out[size_t(m) * OS + row] = silu(v);
+                for (uint k = 0; k < TAPS - 1; k++) {
+                    s[k] = s[k + 1];
+                    cs[size_t(min(m, uint(SLOTS - 1))) * SLOT + row * (TAPS - 1) + k] = s[k];
+                }
+            }
+            continue;
+        }
+#endif
         for (uint m = 0; m < MV_ROWS; m++) {
             const size_t at = size_t(z * MV_ROWS + m) * OS + row;
             float v = sum[r][m];

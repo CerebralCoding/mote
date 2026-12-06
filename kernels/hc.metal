@@ -2,7 +2,9 @@
 // into every stream by its injection weight (`low` rows hold them after the LOW low-rank values). NORM: hn = h
 // RMS-normed over the stream, times w: as halfs under HALF, for the chunk family's matrix units.
 // Vectorized in float4/half4, keeping each thread's updated stream elements in registers so `h` is never read twice.
-// Macros: DIM, HC, ADD, NORM, HALF, XS (the row stride of `low`), LOW, THREADS.
+// MOE (the row family's MoE block, PICKS experts a row): y is summed here as kernels/moe_sum.metal does, from the
+// expert outputs at `y`, the shared expert's and its gate.
+// Macros: DIM, HC, ADD, NORM, HALF, XS (the row stride of `low`), LOW, THREADS, MOE, PICKS.
 #include "model.h"
 
 #if HALF
@@ -18,6 +20,9 @@ kernel void hc(device float *h [[buffer(0)]],
 #if ADD
                const device float *y [[buffer(1)]], const device float *low [[buffer(2)]],
 #endif
+#if MOE
+               const device float4 *shared [[buffer(5)]], const device float *shared_gate [[buffer(6)]],
+#endif
 #if NORM
                const device float *w [[buffer(3)]], device HN4 *hn [[buffer(4)]],
 #endif
@@ -27,8 +32,12 @@ kernel void hc(device float *h [[buffer(0)]],
     const uint s = group.x;
     const uint m = group.y;
     device float4 *hs = (device float4 *)(h + (size_t(m) * HC + s) * DIM);
-#if ADD
+#if MOE
+    const device float4 *ym = (const device float4 *)(y + size_t(m) * PICKS * DIM);
+#elif ADD
     const device float4 *ym = (const device float4 *)(y + size_t(m) * DIM);
+#endif
+#if ADD
     const float inj = low[size_t(m) * XS + LOW + s];
 #endif
     float4 reg[PER_THREAD];
@@ -37,7 +46,12 @@ kernel void hc(device float *h [[buffer(0)]],
         const uint i = k * THREADS + tid;
         if (i >= VECS) break;
         float4 v = hs[i];
-#if ADD
+#if MOE
+        float4 yi = shared_gate[m] * shared[m * VECS + i];
+        for (uint e = 0; e < PICKS; e++) yi += ym[e * VECS + i];
+        v += yi * inj;
+        hs[i] = v;
+#elif ADD
         v += ym[i] * inj;
         hs[i] = v;
 #endif
