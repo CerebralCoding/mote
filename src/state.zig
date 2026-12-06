@@ -5,8 +5,9 @@
 //! every `interval` tokens, and two near the end of its last prompt. One sits a token before the end, where the
 //! next turn of the same conversation (or a retry) picks up: the rendered history of a turn never matches the
 //! tokens it was generated as. The other sits `tail` tokens earlier, for the same context under another question.
-//! A forward ends where a mark goes, but for the tail's under a chunk forward, which keeps a copy as it passes
-//! (where its recurrence can: up to a block of tokens earlier, and not within its first block).
+//! A forward ends where a mark goes, but for one a chunk forward keeps a copy of as it passes: the tail's (up to a
+//! block of tokens earlier, and not within its first block), or else the one a token before the end, the chunk
+//! then taking the last token too.
 const std = @import("std");
 const model = @import("model.zig");
 
@@ -43,7 +44,7 @@ pub const Slot = struct {
     came: usize = 0,
 
     /// Runs the next tokens of `prompt` the slot does not hold yet, one forward's worth: false once it holds them
-    /// all, the last of them a forward of its own, its logits the first new token's.
+    /// all, the last forward's logits (its last row's) the first new token's.
     pub fn prefill(self: *Slot, md: *model.Model, prompt: []const u32, interval: usize) !bool {
         const at = self.st.ids.items.len;
         if (at == prompt.len) return false;
@@ -51,16 +52,18 @@ pub const Slot = struct {
         self.row = 0;
         // A forward ends where a mark goes: the next multiple of `interval`, a token before the end, and `tail`
         // before that unless it is a chunk forward, which keeps the state at its last block boundary up to there
-        // (none: no mark, the forward's start being that close).
+        // (none: no mark, the forward's start being that close). A chunk forward to the end with no tail's mark in
+        // it keeps the state a token before the end, and takes the last token too.
         var end = @min(at + md.chunk_rows, (at / interval + 1) * interval, prompt.len);
         const last = prompt.len - 1;
-        if (at < last) end = @min(end, last);
         const stop = last -| tail;
-        var keep: usize = 0;
+        const fold = end == prompt.len and last - at > model.max_rows and stop <= at;
+        if (at < last and !fold) end = @min(end, last);
+        var keep: usize = if (fold) last - at else 0;
         if (at < stop and stop < end) {
             if (end - at > model.max_rows) keep = (stop - at) / model.gdn_block * model.gdn_block else end = stop;
         }
-        try md.forward(&self.st, prompt[at..end], keep);
+        try md.forward(&self.st, prompt[at..end], keep, end == prompt.len);
         if (keep != 0) try self.mark(md, false, at + keep, md.kept());
         if (end == last or end == stop or end % interval == 0) {
             try self.mark(md, end % interval == 0 and end != last and end != stop, end, self.st.recurrent(md, self.st.cur));
@@ -105,7 +108,7 @@ pub const Slot = struct {
             time += draft_cost;
             ids[n] = try md.draft(st, ids[n - 1], n - 1);
         };
-        try md.forward(st, ids[0..n], 0);
+        try md.forward(st, ids[0..n], 0, true);
         // The drafts stand once they come.
         st.ids.shrinkRetainingCapacity(st.ids.items.len - (n - 1));
         st.cur = 0;

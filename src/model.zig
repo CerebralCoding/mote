@@ -309,7 +309,8 @@ const Step = struct {
     binds: []const Bind,
     /// `sparse`: only once the context outgrows QSA's budget. `per_block`: so, and over the whole blocks so far
     /// rather than `launch.groups[0]`. `per_key`: over the keys a row can attend so far, a simdgroup each.
-    when: enum { always, sparse, per_block, per_key } = .always,
+    /// `logits`: a chunk's readout, only in a forward that asks for its logits.
+    when: enum { always, sparse, per_block, per_key, logits } = .always,
     /// The grid axis that counts the forward's rows, `per` of them a threadgroup: fewer rows dispatch fewer groups.
     /// `mul` grid rows a row (an MoE's pairs), and `plus` groups beyond those.
     rows: ?struct { axis: u8, per: usize, mul: usize = 1, plus: usize = 0 } = null,
@@ -673,6 +674,8 @@ pub const Model = struct {
         tile: usize = kernels.MOE_TILE_ROWS,
         /// A short chunk's forward, where there are no matrix units: its linears run straight off the weights' blocks.
         small: bool = false,
+        /// The streams a hyper-connection reads, if not the scratch's `h`.
+        h: ?Buf = null,
         steps: std.ArrayList(Step) = .empty,
         /// "blk.<layer>." while a block is being built.
         prefix: []const u8 = "",
@@ -830,7 +833,7 @@ pub const Model = struct {
             const s = &b.md.scratch;
             var binds: [5]Bind = undefined;
             var nb: usize = 1;
-            binds[0] = fx(0, s.h);
+            binds[0] = fx(0, b.h orelse s.h);
             if (add_y) {
                 binds[1] = fx(1, s.y);
                 binds[2] = fx(2, s.low);
@@ -1022,11 +1025,11 @@ pub const Model = struct {
         }
 
         /// The streams read out through a hyper-connection into logits, and their statistics for `top`.
-        fn readout(b: *Builder, norm: []const u8, down: []const u8, up: []const u8) !void {
+        fn readout(b: *Builder, norm: []const u8, down: []const u8, up: []const u8, add_y: bool) !void {
             const md = b.md;
             const hp = md.hp;
             const s = &md.scratch;
-            try b.hcRead(norm, down, up, true);
+            try b.hcRead(norm, down, up, add_y);
             try b.linear(md.weight("output.weight") catch try md.weight("token_embd.weight"), s.x, s.logits, .{});
             try b.kernel("logit_stats", &.{ mac("VOCAB", hp.vocab), mac("CHUNK", chunk) }, .{ ((hp.vocab + chunk - 1) / chunk + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.logits), fx(1, s.stats) });
         }
@@ -1059,7 +1062,7 @@ pub const Model = struct {
             if (!drafting) return;
             try b.hcRead("hc_ffn_norm.weight", "hc_ffn_down_inject.weight", "hc_ffn_up.weight", true);
             try b.moe();
-            try b.readout("nextn.hc_head_norm.weight", "nextn.hc_head_down.weight", "nextn.hc_head_up.weight");
+            try b.readout("nextn.hc_head_norm.weight", "nextn.hc_head_down.weight", "nextn.hc_head_up.weight", true);
         }
 
         /// kernels/rows.metal: rows of `k` weights as f32, `copies` times side by side.
@@ -1151,11 +1154,24 @@ pub const Model = struct {
             try b.moe();
         }
         b.prefix = "";
-        // A chunk stops at the state it leaves: the tokens after it read the logits.
         if (which != .chunk and which != .chunk_small) {
-            try b.readout("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight");
-        } else if (hp.mtp) {
+            try b.readout("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", true);
+        } else {
+            // A chunk's logits are its last row's, read out as a forward of one row. Its streams go where a block's
+            // output does: none is waiting there.
             try b.streams(true, null);
+            if (!hp.mtp) b.last().when = .logits;
+            const from = b.steps.items.len;
+            try b.kernel("last_row", &.{mac("XS", hp.hc * hp.dim)}, .{ (hp.hc * hp.dim + 63) / 64, 1, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.h), fx(1, s.y), fx(2, b.ctl) });
+            b.m = 1;
+            b.h = s.y;
+            try b.readout("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", false);
+            for (b.steps.items[from..]) |*step| {
+                step.when = .logits;
+                step.rows = null;
+            }
+            b.m = which.rows(md.chunk_rows);
+            b.h = null;
         }
         if (hp.mtp) {
             b.ctl = md.head_ctl;
@@ -1167,12 +1183,13 @@ pub const Model = struct {
     }
 
     /// Runs `ids` (at most `md.chunk_rows`) through the trunk on top of `st`, appending them to it. Of up to `max_rows`
-    /// ids, row i's logits are then readable through `top`. A forward of more can leave the recurrent state as it
-    /// stood ahead of row `keep`, a multiple of `gdn_block`, in the scratch's `kept_gdn` and `kept_hist` (0: no).
-    pub fn forward(md: *Model, st: *State, ids: []const u32, keep: usize) !void {
+    /// ids, row i's logits are then readable through `top`; of more, the last row's as row 0 if `logits`. A forward
+    /// of more can leave the recurrent state as it stood ahead of row `keep` in the scratch's `kept_gdn` and
+    /// `kept_hist` (0: no): within a block of `gdn_block` rows, at the cost of a block more of the recurrence.
+    pub fn forward(md: *Model, st: *State, ids: []const u32, keep: usize, logits: bool) !void {
         const hp = md.hp;
         const pos = st.ids.items.len;
-        std.debug.assert(ids.len >= 1 and ids.len <= md.chunk_rows and keep < ids.len and keep % gdn_block == 0 and (keep == 0 or ids.len > max_rows));
+        std.debug.assert(ids.len >= 1 and ids.len <= md.chunk_rows and keep < ids.len and (keep == 0 or ids.len > max_rows));
         if (pos + ids.len > md.ctx) return error.ContextFull;
         var which = Program.of(ids.len);
         // Without matrix units a short chunk's experts have a few rows each, and a dequant pass costs more than it saves.
@@ -1218,7 +1235,7 @@ pub const Model = struct {
             }
         }
         md.stageNgrams(st.ids.items, ids);
-        try md.run(which, st, pos, ids.len);
+        try md.run(which, st, pos, ids.len, logits);
         try st.ids.appendSlice(md.gpa, ids);
         st.cur = @intCast(@min(ids.len, which.states()) - 1);
     }
@@ -1243,7 +1260,7 @@ pub const Model = struct {
             const first = at + 2 - c;
             md.angles(&ctl.block_cos[0], &ctl.block_sin[0], if (first < n) st.where.items[first] else @splat(@intCast(next + first - n)));
         }
-        try md.run(if (ahead == 0) .draft else .chain, st, at, 1);
+        try md.run(if (ahead == 0) .draft else .chain, st, at, 1, false);
         var best: [1]Cand = undefined;
         _ = md.top(0, &best);
         return best[0].id;
@@ -1282,8 +1299,9 @@ pub const Model = struct {
         return if (isImage(id)) md.image_pad else id;
     }
 
-    /// Runs program `which` over `n` rows on top of `st`, the first at place `pos` of the histories.
-    fn run(md: *Model, which: Program, st: *const State, pos: usize, n: usize) !void {
+    /// Runs program `which` over `n` rows on top of `st`, the first at place `pos` of the histories, a chunk's
+    /// readout too if `logits`.
+    fn run(md: *Model, which: Program, st: *const State, pos: usize, n: usize, logits: bool) !void {
         const hp = md.hp;
         const steps = try md.program(which);
         const blocks = (pos + n) / hp.compress;
@@ -1294,7 +1312,9 @@ pub const Model = struct {
         var cmds = md.dev.commands();
         for (steps) |step| {
             var groups = step.launch.groups;
-            if (step.when == .per_key) {
+            if (step.when == .logits) {
+                if (!logits) continue;
+            } else if (step.when == .per_key) {
                 const simdgroups = step.launch.group[1];
                 groups[0] = (@min(pos + n, hp.attendMax()) + simdgroups - 1) / simdgroups;
             } else if (step.when != .always and !sparse) continue;

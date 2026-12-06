@@ -9,7 +9,8 @@
 // The decays enter as exp of a difference only, at most 1: their products and quotients overflow.
 // A threadgroup is one value head, 1,024 threads. `gin` is gdn_prep's q | k | v, halfs (the rows from the forward's
 // last to its block's end are read too, as tokens of no strength), `state` [NV][value dim][key dim], `kept` a copy
-// as it stood ahead of row ctl->keep, a block's first; `out` [row][NV][DK] (gdn_gate norms and gates it). `work`
+// as it stood ahead of row ctl->keep; `out` [row][NV][DK] (gdn_gate norms and gates it). A keep inside a block splits
+// it in two passes, each of the other's tokens of no strength (and its outputs not stored). `work`
 // is the operands the matrix units read from memory: S as halfs [NV][DK][DK], then U and U' as halfs
 // [NV][2][C][DK], then the right sides, floats [NV][C][DK]. Macros: NK, NV, DK (128), CH, RUN (model.h).
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -24,18 +25,20 @@ using namespace mpp::tensor_ops;
 #define R32 (32 / RUN)
 #define R16 (16 / RUN)
 
-// The block from row M0: its running log decays, their exps, each token's decay to the block's end and strength.
-#define STAGE(M0) \
+// The block from row M0, its rows [LO, HI) live: its running log decays, their exps, each token's decay to the
+// block's end and strength.
+#define LIVE(r, LO, HI) ((r) >= (LO) && (r) < (HI))
+#define STAGE(M0, LO, HI) \
     if (tid < C) { \
-        const uint live_ = min(uint(C), n - (M0)); \
-        const float lo_ = lane < live_ ? gb[size_t((M0) + lane) * 2 * NV + t] : 0.0f; \
-        const float hi_ = 32 + lane < live_ ? gb[size_t((M0) + 32 + lane) * 2 * NV + t] : 0.0f; \
+        const bool live_ = LIVE((M0) + tid, LO, HI); \
+        const float lo_ = LIVE((M0) + lane, LO, HI) ? gb[size_t((M0) + lane) * 2 * NV + t] : 0.0f; \
+        const float hi_ = LIVE((M0) + 32 + lane, LO, HI) ? gb[size_t((M0) + 32 + lane) * 2 * NV + t] : 0.0f; \
         const float all_ = simd_sum(lo_) + simd_sum(hi_); \
         const float g_ = sg == 0 ? simd_prefix_inclusive_sum(lo_) : simd_sum(lo_) + simd_prefix_inclusive_sum(hi_); \
         gs[tid] = g_; \
         gam[tid] = exp(g_); \
-        wl[tid] = tid < live_ ? exp(all_ - g_) : 0.0f; \
-        bs[tid] = tid < live_ ? gb[size_t((M0) + tid) * 2 * NV + NV + t] : 0.0f; \
+        wl[tid] = live_ ? exp(all_ - g_) : 0.0f; \
+        bs[tid] = live_ ? gb[size_t((M0) + tid) * 2 * NV + NV + t] : 0.0f; \
     }
 
 kernel void gdn_scan(const device half *gin [[buffer(0)]], const device float *gb [[buffer(1)]],
@@ -120,12 +123,14 @@ kernel void gdn_scan(const device half *gin [[buffer(0)]], const device float *g
         SETR(cs, g, s)
         *(device HR *)(sht + at) = HR(s);
     }
-    STAGE(0)
+    // This pass's block and its live rows [lo, hi).
+    uint m0 = 0, lo = 0, hi = min(uint(C), keep);
+    STAGE(0, lo, hi)
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-    for (uint m0 = 0; m0 < n; m0 += C) {
+    while (lo < n) {
         const float last = gam[C - 1];
-        if (holds && m0 == keep) for (uint g = 0; g < R32; g++) {
+        if (holds && lo == keep) for (uint g = 0; g < R32; g++) {
             *(device FR *)(kt + (32 * rv + row32[g]) * DK + 32 * ck + col32[g]) = GETR(cs, g);
         }
         if (takes) {
@@ -193,7 +198,7 @@ kernel void gdn_scan(const device half *gin [[buffer(0)]], const device float *g
             op3.run(tl, tr, cp);
             for (uint g = 0; g < R32; g++) {
                 const uint r = m0 + 32 * rh + row32[g];
-                if (r < n) *(device FR *)(out + (size_t(r) * NV + t) * DK + 32 * cq + col32[g]) = GETR(cp, g);
+                if (LIVE(r, lo, hi)) *(device FR *)(out + (size_t(r) * NV + t) * DK + 32 * cq + col32[g]) = GETR(cp, g);
             }
         }
         if (holds) {
@@ -203,7 +208,16 @@ kernel void gdn_scan(const device half *gin [[buffer(0)]], const device float *g
             op4.run(tl, tr, cs);
             for (uint g = 0; g < R32; g++) *(device HR *)(sht + (32 * rv + row32[g]) * DK + 32 * ck + col32[g]) = HR(GETR(cs, g));
         }
-        if (m0 + C < n) STAGE(m0 + C)
+        // The block's second pass after a keep inside it, else the next block.
+        if (hi % C != 0 && hi < n) {
+            lo = hi;
+            hi = min(m0 + C, n);
+        } else {
+            m0 += C;
+            lo = m0;
+            hi = min(m0 + C, keep > m0 ? keep : n);
+        }
+        if (lo < n) STAGE(m0, lo, hi)
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
     if (holds) for (uint g = 0; g < R32; g++) *(device FR *)(st + (32 * rv + row32[g]) * DK + 32 * ck + col32[g]) = GETR(cs, g);
