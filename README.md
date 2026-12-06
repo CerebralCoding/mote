@@ -5,9 +5,13 @@ A small inference engine for one model, [Qwen4-35B-A3B](https://huggingface.co/u
 Overnight, experiment, not for production use. Use [MLX-Serve](https://mlxserve.com) for real things.
 
 ```sh
-./build.sh release
-./mote
+brew tap ddalcu/mote https://github.com/ddalcu/mote
+brew trust ddalcu/mote
+brew install mote
+mote
 ```
+
+Or from source: `./build.sh release && ./mote`.
 
 - Zig and Metal on system frameworks only: no MLX, no llama.cpp, no Python.
 - Reads every GGUF quant unsloth ships, IQ1 to BF16, straight from the file. Blocks are decoded inside the Metal kernels.
@@ -17,9 +21,9 @@ Overnight, experiment, not for production use. Use [MLX-Serve](https://mlxserve.
 ## Requirements
 
 - An Apple Silicon Mac on macOS 26 or later
-- [Zig](https://ziglang.org/download/) 0.17.0
+- [Zig](https://ziglang.org/download/) 0.17, to build from source
 
-Developed on an M5 Ultra and checked on an M4 Max. M1 to M3 take the same code path as the M4 but have not been run end to end.
+Developed on an M5 Ultra and checked on an M4 Max and a 16 GB M4 Mac mini. M1 to M3 take the same code path as the M4 but have not been run end to end.
 
 ## Models
 
@@ -80,6 +84,8 @@ One reply is generated at a time; other requests wait their turn.
 
 The GPU holds the pack's first shard. The second shard, the n-gram table, is read from disk as it is needed. On top of the weights the agent takes about 9 GB at the default context and the server about 19 GB, since it keeps four conversations. A smaller `--ctx` lowers both. On a Mac with less memory the prompt is prefilled in shorter chunks (down to 512 tokens, 8192 where memory allows), which trades some prefill speed for memory.
 
+A 16 GB Mac runs UD-IQ1_S with `--no-vision` and a smaller context: `--ctx 14336` with MTP, `--ctx 16384` without. Filled contexts of 15,360 tokens with MTP and 18,432 without were the largest that held on a 16 GB M4 with nothing else running; past that macOS kills the process.
+
 ## Performance
 
 Q8_0 on an M5 Ultra, measured with llmprobe (median of three runs):
@@ -94,6 +100,8 @@ Q8_0 on an M5 Ultra, measured with llmprobe (median of three runs):
 | First token, 1536×1536 image | 0.79 s |
 
 UD-IQ2_XXS on an M4 Max decodes at 115 to 128 tok/s (92 without MTP) and prefills at about 1,800 tok/s.
+
+UD-IQ1_S on a 16 GB M4 Mac mini decodes at 43 tok/s (36 without MTP), prefills a 517-token prompt at about 300 tok/s and a 4.3K one at 390 to 400, with the first token of a short prompt in 0.38 s. llama.cpp on the same pack: 34.6 tok/s, 314 and 305 tok/s, 0.37 s.
 
 ## Tests
 
@@ -113,6 +121,10 @@ src/       the engine, the API, the agent and its terminal box
 kernels/   Metal sources, compiled when mote starts (it reads them from beside the binary)
 tests/     the four scripts above and their fixtures
 ```
+
+## Releases
+
+Pushing a tag `vX.Y.Z` builds mote on GitHub Actions, attaches `mote-macos-arm64.tar.gz` to a release, and points `Formula/mote.rb` at it (`.github/workflows/release.yml`).
 
 ## License
 
