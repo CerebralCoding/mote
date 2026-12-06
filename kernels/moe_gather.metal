@@ -8,7 +8,8 @@
 // times the pair's routing weight, silu(gate) * v * weight, as halfs in sorted order; 3 the sums as halfs at the
 // pair's own row (`order`'s). PAIR: w is a gate bank and `up` its up bank, of one type, and a
 // threadgroup's weight rows 32 outputs of each: ACT 2 without the gate rows ever leaving the registers.
-// After mlx-serve's gather_nax kernels (src/sdk/quant/gguf/metal/kernels).
+// After mlx-serve's gather_nax kernels (src/sdk/quant/gguf/metal/kernels). Macro NK: no matrix units, simd_mm.h's
+// tile instead.
 #define UNIT32 1
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include "quant.h"
@@ -39,7 +40,6 @@ kernel void moe_gather(const device half *x [[buffer(0)]], const device uint8_t 
 #endif
                        const device Pick *pick [[buffer(4)]], const device uint *order [[buffer(5)]],
                        const device int *runs [[buffer(6)]], GG_ARGS) {
-    threadgroup half wt[2][WR * WS];
     GG_STAGE
     const uint tid = thread_index_in_threadgroup;
     const int sg = int(simdgroup_index_in_threadgroup);
@@ -65,6 +65,27 @@ kernel void moe_gather(const device half *x [[buffer(0)]], const device uint8_t 
     // This thread's weight row and which unit of a step it decodes; its simdgroup's rows of the window.
     const uint wr = n0 + tid % COLS;
     const uint part = tid / WR;
+#ifdef NK
+#define MM_X(r) (x + size_t(m0 + (r)) * K)
+#include "simd_mm.h"
+    for (uint e = tid; e < uint(live) * COLS; e += 128) {
+        const int r = int(e / COLS);
+        const uint col = e % COLS;
+        const float v = stg[r * WR + col];
+        const uint pair = order[m0 + r];
+        const size_t to = size_t(m0 + r) * N + n0 + col;
+#if PAIR
+        out[to] = half(stg[r * WR + COLS + col] * v * sigmoid(v) * pick[pair].weight);
+#elif ACT == 2
+        out[to] = half(v * silu(gate[to]) * pick[pair].weight);
+#elif ACT == 3
+        out[size_t(pair) * N + n0 + col] = half(v);
+#else
+        out[to] = v;
+#endif
+    }
+#else
+    threadgroup half wt[2][WR * WS];
     const int r0 = max(32 * sg, shift), r1 = min(32 * sg + 32, shift + live);
     constexpr auto desc = matmul2d_descriptor(32, 32, KS, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
@@ -119,4 +140,5 @@ kernel void moe_gather(const device half *x [[buffer(0)]], const device uint8_t 
         *(device FR *)(out + to + 32) = v1;
 #endif
     }
+#endif
 }

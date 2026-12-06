@@ -190,18 +190,86 @@ test "matvec equals a CPU dot product: every type, 1-8 activation rows, striped 
     }
 }
 
+test "qgemm equals a CPU dot product: every type, ragged rows and outputs, each activation" {
+    const pool = metal.Pool.open();
+    defer pool.close();
+    const g = try Gpu.init();
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(11);
+    const rng = prng.random();
+    // [k, n, rows]: outputs ragged against the tile's 64 (the hyper-connections' 260), rows against its 32.
+    const shapes = [_][3]usize{ .{ 512, 260, 45 }, .{ 2048, 128, 7 }, .{ 256, 64, 64 } };
+    inline for (all_types) |ty| {
+        for (shapes) |shape| {
+            const k = shape[0];
+            const n = shape[1];
+            const rows = shape[2];
+            const w = try g.dev.buffer(kernels.rowBytes(ty, k) * n);
+            defer w.deinit();
+            const ref = try gpa.alloc(f32, k * n);
+            defer gpa.free(ref);
+            try makeWeight(ty, rng, k, n, w.bytes(), ref);
+            const a = try g.dev.buffer(rows * k * 2);
+            defer a.deinit();
+            const av = a.as(f16)[0 .. rows * k];
+            for (av) |*v| v.* = @floatCast((rng.float(f32) - 0.5) / 4);
+            const aux = try g.dev.buffer(rows * n * 4);
+            defer aux.deinit();
+            for (aux.as(f32)[0 .. rows * n]) |*v| v.* = rng.float(f32) * 4 - 2;
+            const ctl = try g.dev.buffer(16);
+            defer ctl.deinit();
+            ctl.as(u32)[1] = @intCast(rows);
+            const o = try g.dev.buffer(rows * n * 4);
+            defer o.deinit();
+            const hc = 4;
+            const low = n / 2;
+            for ([_]kernels.Act{ .none, .hc, .swiglu }, [_]usize{ kernels.QGEMM_ROWS, kernels.QGEMM_ROWS / 2, kernels.QGEMM_ROWS }) |act, tr| {
+                var l = try g.ks.qgemm(ty, k, n, act, hc, low, false, 1, tr);
+                l.groups[1] = (rows + tr - 1) / tr;
+                try g.run(l, &.{ a, w, o, aux, ctl }, &.{ 0, 0, 0, 0, 0 });
+                const got = o.as(f32);
+                for (0..rows) |m| for (0..n) |r| {
+                    var sum: f64 = 0;
+                    var scale: f64 = 0;
+                    for (av[m * k ..][0..k], ref[r * k ..][0..k]) |x, y| {
+                        sum += @as(f64, x) * y;
+                        scale += @abs(@as(f64, x) * y);
+                    }
+                    const gate: f64 = aux.as(f32)[m * n + r];
+                    // The weights pass through halfs: 11 bits.
+                    const tol = 1e-3 * scale + 1e-6;
+                    const want, const slack = switch (act) {
+                        .hc => if (r < low) .{ silu(sum / hc), tol / hc * 1.1 } else .{ 2 / (1 + @exp(-sum / hc)), tol / hc / 2 },
+                        .swiglu => .{ sum * silu(gate), tol * @abs(silu(gate)) },
+                        else => .{ sum, tol },
+                    };
+                    if (@abs(want - got[m * n + r]) > slack) {
+                        std.debug.print("{s} qgemm {s} k={d} n={d} rows={d}: row {d} out {d}: gpu {d} cpu {d}\n", .{ @tagName(ty), @tagName(act), k, n, rows, m, r, got[m * n + r], want });
+                        return error.TestUnexpectedResult;
+                    }
+                };
+            }
+        }
+    }
+}
+
 fn silu(v: f64) f64 {
     return v / (1 + @exp(-v));
 }
 
 test "the expert gather equals a CPU dot product: every type, ragged runs, each output" {
+    try expertGather(kernels.MOE_TILE_ROWS);
+    try expertGather(kernels.MOE_SIMD_TILE_ROWS);
+    try expertGather(kernels.MOE_SMALL_TILE_ROWS);
+}
+
+fn expertGather(comptime tr: usize) !void {
     const pool = metal.Pool.open();
     defer pool.close();
     const g = try Gpu.init();
     defer g.deinit();
     var prng = std.Random.DefaultPrng.init(13);
     const rng = prng.random();
-    const tr = kernels.MOE_TILE_ROWS;
     const experts = 5;
     const k = 256;
     const n = 128;
@@ -276,7 +344,7 @@ test "the expert gather equals a CPU dot product: every type, ragged runs, each 
                     .sums => .none,
                     .own => .weigh,
                     .paired => .swiglu,
-                }, mode == .paired);
+                }, mode == .paired, tr);
                 // A tile past the last returns.
                 l.groups[1] = tile + 1;
                 try g.run(l, &.{ x, banks[0], out, banks[1], pick, order, runs }, &.{ 0, 0, 0, 0, 0, 0, 0 });

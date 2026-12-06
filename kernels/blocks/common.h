@@ -69,6 +69,12 @@ struct GgRow {
     }
 };
 
+// A unit's 32 weights kept in registers until a tile in threadgroup memory is free to take them (simd_mm.h).
+struct GgKeep {
+    half4 v[8];
+    void emit(uint i, float4 w) { v[i] = half4(w); }
+};
+
 #define GG_U4(p) uint4(uchar4(*(const device packed_uchar4 *)(p)))
 // The 4 bytes of a word as lanes: a split row's payload comes in as aligned 16-byte loads.
 inline uint4 gg_bytes(uint w) {

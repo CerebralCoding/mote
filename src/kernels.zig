@@ -17,9 +17,11 @@ const SIMDGROUPS = 2;
 /// Simdgroups a matvec should put in flight before it starts packing rows.
 const MIN_SIMDGROUPS = 512;
 
-/// An MoE bank's picked experts: weight rows a simdgroup owns and simdgroups a threadgroup (mlx-serve's gather).
+/// An MoE bank's picked experts: weight rows a simdgroup owns and simdgroups a threadgroup (mlx-serve's gather), the
+/// latter 2 without matrix units (M4: 2.5% more tokens a second decoding than 8).
 const GATHER_RPT = 4;
 const GATHER_SIMDGROUPS = 8;
+const GATHER_SIMDGROUPS_SIMD = 2;
 
 /// What a matvec does to a dot product before storing it (kernels/matvec.metal ACT). From `bias` on: the vision
 /// tower's, which only `gemm` knows.
@@ -28,8 +30,15 @@ pub const Act = enum(u8) { none, hc, swiglu, weigh, bias, gelu, gelu_erf, bias_a
 /// The chunk family's tile (kernels/gemm.metal): rows by outputs a threadgroup of the matrix units takes, and its
 /// simdgroups. 64 x 64 over 4 measured best on an M5 Ultra (58 T multiply-adds a second; 32 x 32 over 1: 50 T).
 pub const GEMM_ROWS = 64;
-/// Rows of an expert a `moeGather` threadgroup takes: its weights are decoded once per that many.
+/// Rows of an expert a `moeGather` threadgroup takes: its weights are decoded once per that many. On the matrix units:
 pub const MOE_TILE_ROWS = 128;
+/// Without them, on 8x8 simdgroup matrices (kernels/moe_gather.metal NK): a chunk's tile, and a short chunk's, where an
+/// expert has a few rows. A step decodes MOE_SIMD_STEP weights of each weight row.
+pub const MOE_SIMD_TILE_ROWS = 32;
+pub const MOE_SMALL_TILE_ROWS = 8;
+const MOE_SIMD_STEP = 32;
+/// Rows a `qgemm` threadgroup takes: the weight rows are decoded once per that many.
+pub const QGEMM_ROWS = 32;
 const GEMM_COLS = 64;
 const GEMM_SIMDGROUPS = 4;
 
@@ -141,7 +150,7 @@ pub const Kernels = struct {
         const least: usize = if (o.pair) 2 else 1;
         while (o.picks == 0 and rpt > least and n / rpt < MIN_SIMDGROUPS) rpt /= 2;
         rpt = @max(rpt, least);
-        const sgs: usize = if (o.picks > 0) GATHER_SIMDGROUPS else SIMDGROUPS;
+        const sgs: usize = if (o.picks == 0) SIMDGROUPS else if (self.dev.matrixUnits()) GATHER_SIMDGROUPS else GATHER_SIMDGROUPS_SIMD;
         var macros: std.ArrayList(Macro) = .empty;
         defer macros.deinit(self.gpa);
         try macros.appendSlice(self.gpa, &.{
@@ -192,6 +201,21 @@ pub const Kernels = struct {
         return .{ .pipeline = p, .groups = .{ (n + cols - 1) / cols, 1, 1 }, .group = .{ SIMD_WIDTH * simdgroups, 1, 1 } };
     }
 
+    /// `gemm` straight off a weight of `ty` where there are no matrix units (kernels/qgemm.metal): no dequant pass.
+    /// Buffers: 0 a, 1 the weight, 2 out, 3 the gate rows (`.swiglu`), 4 the control block. The grid's y counts
+    /// `tr` rows (QGEMM_ROWS or half).
+    pub fn qgemm(self: *Kernels, ty: GgmlType, k: usize, n: usize, act: Act, hc: usize, low: usize, half_out: bool, per: usize, tr: usize) !Launch {
+        std.debug.assert(k % 64 == 0 and @intFromEnum(act) <= @intFromEnum(Act.swiglu));
+        const p = try self.get("qgemm", &.{
+            .{ .name = "TY", .value = @backingInt(ty) },   .{ .name = "K", .value = @intCast(k) },
+            .{ .name = "N", .value = @intCast(n) },        .{ .name = "TR", .value = @intCast(tr) },
+            .{ .name = "NK", .value = MOE_SIMD_STEP },     .{ .name = "HC", .value = @intCast(hc) },
+            .{ .name = "LOW", .value = @intCast(low) },    .{ .name = "ACT", .value = @intFromEnum(act) },
+            .{ .name = "HOUT", .value = @intFromBool(half_out) }, .{ .name = "PER", .value = @intCast(per) },
+        });
+        return .{ .pipeline = p, .groups = .{ (n + 63) / 64, 1, 1 }, .group = .{ 128, 1, 1 } };
+    }
+
     /// How a lane holds its elements of a matrix multiply's result (kernels/model.h `RUN`): in fours on the matrix
     /// units of an M5, in twos where simdgroup matrices multiply.
     pub fn run(self: *const Kernels) Macro {
@@ -200,15 +224,16 @@ pub const Kernels = struct {
 
     /// An MoE bank over a chunk's pairs sorted by expert (kernels/moe_gather.metal): `n` outputs
     /// an expert. Buffers: 0 x, 1 the bank, 2 out, 3 the gate rows (`.swiglu`) or, `pair`, the up bank, 4 the picks,
-    /// 5 the order, 6 the runs. The grid's y counts tiles of MOE_TILE_ROWS rows.
-    pub fn moeGather(self: *Kernels, ty: GgmlType, k: usize, n: usize, experts: usize, act: Act, pair: bool) !Launch {
+    /// 5 the order, 6 the runs. The grid's y counts tiles of `tile` rows (one of the MOE_*_TILE_ROWS).
+    pub fn moeGather(self: *Kernels, ty: GgmlType, k: usize, n: usize, experts: usize, act: Act, pair: bool, tile: usize) !Launch {
         std.debug.assert(k % 64 == 0 and n % 64 == 0);
         const cols: usize = if (pair) 32 else 64;
+        const shape: Macro = if (tile <= MOE_SIMD_TILE_ROWS) .{ .name = "NK", .value = MOE_SIMD_STEP } else self.run();
         const p = try self.get("moe_gather", &.{
             .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(k) },
             .{ .name = "N", .value = @intCast(n) },      .{ .name = "EXPERTS", .value = @intCast(experts) },
             .{ .name = "ACT", .value = @intFromEnum(act) }, .{ .name = "PAIR", .value = @intFromBool(pair) },
-            .{ .name = "TR", .value = MOE_TILE_ROWS },   self.run(),
+            .{ .name = "TR", .value = @intCast(tile) },  shape,
         });
         return .{ .pipeline = p, .groups = .{ n / cols, 1, 1 }, .group = .{ 128, 1, 1 } };
     }

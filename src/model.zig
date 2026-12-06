@@ -22,6 +22,8 @@ pub const gdn_block = 64;
 pub const max_chunk_rows = 8192;
 /// Shortest chunk worth running, and the step the length is rounded down by.
 const min_chunk_rows = 512;
+/// Chunks up to this long run `chunk_small` where there are no matrix units.
+const small_chunk_rows = 256;
 const chunk_step = 256;
 /// Bytes of scratch a chunk row takes, measured (538 KB), and the share of the GPU's working set the load aims to
 /// stay under: past it the machine swaps.
@@ -348,10 +350,13 @@ const Program = enum(usize) {
     chunk,
     draft,
     chain,
+    /// A chunk of at most `small_chunk_rows`: the same forward, its expert banks in tiles of fewer rows and its
+    /// linears straight off the weights' blocks.
+    chunk_small,
     /// Below `slots`: the trunk's forward of one row more than that.
     _,
 
-    const count = slots + 4;
+    const count = slots + 5;
 
     fn of(n: usize) Program {
         return if (n <= slots) @enumFromInt(n - 1) else if (n <= max_rows) .few else .chunk;
@@ -361,14 +366,14 @@ const Program = enum(usize) {
         return switch (p) {
             .draft, .chain => 1,
             .few => max_rows,
-            .chunk => chunk_rows,
+            .chunk, .chunk_small => chunk_rows,
             _ => @intFromEnum(p) + 1,
         };
     }
 
     /// Slots of the recurrent state its kernels leave: the chunk family knows the first only.
     fn states(p: Program) usize {
-        return if (p == .chunk) 1 else slots;
+        return if (p == .chunk or p == .chunk_small) 1 else slots;
     }
 };
 
@@ -664,6 +669,10 @@ pub const Model = struct {
         slots: usize,
         /// The control block its kernels read.
         ctl: Buf,
+        /// Rows of an expert's tokens a tile of the MoE banks takes.
+        tile: usize = kernels.MOE_TILE_ROWS,
+        /// A short chunk's forward, where there are no matrix units: its linears run straight off the weights' blocks.
+        small: bool = false,
         steps: std.ArrayList(Step) = .empty,
         /// "blk.<layer>." while a block is being built.
         prefix: []const u8 = "",
@@ -760,24 +769,33 @@ pub const Model = struct {
         }
 
         /// `linear` over a chunk: the weight decoded to halfs once, then the matrix units over the rows as halfs,
-        /// which `x` holds if `o.halfs`; `out` gets halfs if `o.half_out`.
+        /// which `x` holds if `o.halfs`; `out` gets halfs if `o.half_out`. A short chunk without matrix units runs
+        /// `qgemm` straight off the weight's blocks instead: its multiply is slower, but it skips the dequant pass.
         fn gemm(b: *Builder, wt: Weight, x: Buf, o: anytype, out: Buf) !void {
             const md = b.md;
             const s = &md.scratch;
-            try b.add("dequant", try md.ker.dequantHalf(wt.ty, wt.k * wt.rows), &.{ .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off }, fx(1, s.wh) });
+            const direct = b.small and wt.k % 64 == 0;
+            if (!direct) try b.add("dequant", try md.ker.dequantHalf(wt.ty, wt.k * wt.rows), &.{ .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off }, fx(1, s.wh) });
             // x and the normed streams come as halfs from the kernels that made them.
             const a = if (o.halfs) x else if (x.id == s.x.id) s.xh else if (x.id == s.hn.id) s.hn else s.ah;
             if (!o.halfs and a.id == s.ah.id) try b.kernel("to_half", &.{ mac("K", wt.k), mac("XS", wt.k) }, .{ (wt.k / 4 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, x), fx(1, a), fx(2, b.ctl) });
             var binds: [5]Bind = undefined;
             var nb: usize = 3;
             binds[0] = fx(0, a);
-            binds[1] = fx(1, s.wh);
+            binds[1] = if (direct) .{ .index = 1, .src = .{ .fixed = wt.buf }, .off = wt.off } else fx(1, s.wh);
             binds[2] = fx(2, out);
             if (o.gate) |g| {
                 binds[nb] = fx(3, g);
                 nb += 1;
             }
             binds[nb] = fx(4, b.ctl);
+            if (direct) {
+                // Fewer than 512 outputs make few threadgroups of QGEMM_ROWS rows: half as many rows, twice the threadgroups.
+                const tr: usize = if (wt.rows < 512) kernels.QGEMM_ROWS / 2 else kernels.QGEMM_ROWS;
+                try b.add(wt.leaf, try md.ker.qgemm(wt.ty, wt.k, wt.rows, o.act, md.hp.hc, md.hp.low, o.half_out, o.per, tr), binds[0 .. nb + 1]);
+                b.last().rows = .{ .axis = 1, .per = tr, .mul = o.per };
+                return;
+            }
             try b.add(wt.leaf, try md.ker.gemm(wt.k, wt.rows, o.act, md.hp.hc, md.hp.low, o.half_out, o.per), binds[0 .. nb + 1]);
             b.last().rows = .{ .axis = 1, .per = kernels.GEMM_ROWS, .mul = o.per };
         }
@@ -934,7 +952,7 @@ pub const Model = struct {
             try b.linear(try b.w("ffn_down_shexp.weight"), s.sh_hidden, s.sh_out, .{});
             if (b.m > max_rows) {
                 // The pairs sorted by expert: a bank's weights are then decoded once per tile of an expert's rows.
-                try b.kernel("moe_sort", &.{ mac("EXPERTS", hp.experts), mac("PICKS", hp.picks), mac("TR", kernels.MOE_TILE_ROWS) }, .{ 1, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.pick), fx(1, s.order), fx(2, s.runs), fx(3, b.ctl) });
+                try b.kernel("moe_sort", &.{ mac("EXPERTS", hp.experts), mac("PICKS", hp.picks), mac("TR", b.tile) }, .{ 1, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.pick), fx(1, s.order), fx(2, s.runs), fx(3, b.ctl) });
                 try b.kernel("moe_rows", &.{ mac("DIM", hp.dim), mac("PICKS", hp.picks) }, .{ (hp.dim / 8 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.xh), fx(1, s.order), fx(2, s.xg), fx(3, b.ctl) });
                 b.last().rows.?.mul = hp.picks;
                 const gate = try b.w("ffn_gate_exps.weight");
@@ -976,9 +994,9 @@ pub const Model = struct {
             binds[nb] = fx(4, s.pick);
             binds[nb + 1] = fx(5, s.order);
             binds[nb + 2] = fx(6, s.runs);
-            try b.add(wt.leaf, try b.md.ker.moeGather(wt.ty, wt.k, wt.rows / hp.experts, hp.experts, act, up != null), binds[0 .. nb + 3]);
+            try b.add(wt.leaf, try b.md.ker.moeGather(wt.ty, wt.k, wt.rows / hp.experts, hp.experts, act, up != null, b.tile), binds[0 .. nb + 3]);
             // An expert's last tile may be short: at most one more tile an expert than the pairs fill.
-            b.last().rows = .{ .axis = 1, .mul = hp.picks, .per = kernels.MOE_TILE_ROWS, .plus = hp.experts };
+            b.last().rows = .{ .axis = 1, .mul = hp.picks, .per = b.tile, .plus = hp.experts };
         }
 
         /// The n-gram embedding into the streams, from the rows `stageNgrams` read.
@@ -1095,6 +1113,7 @@ pub const Model = struct {
         for (0..Program.count) |i| {
             const p: Program = @enumFromInt(i);
             if ((p == .draft or p == .chain) and !md.hp.mtp) continue;
+            if (p == .chunk_small and md.nax) continue;
             _ = try md.program(p);
         }
     }
@@ -1104,7 +1123,8 @@ pub const Model = struct {
         if (md.programs[@intFromEnum(which)]) |p| return p;
         const hp = md.hp;
         const s = &md.scratch;
-        var b = Builder{ .md = md, .m = which.rows(md.chunk_rows), .slots = which.states(), .ctl = md.ctl };
+        const tile: usize = if (md.nax) kernels.MOE_TILE_ROWS else if (which == .chunk_small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
+        var b = Builder{ .md = md, .m = which.rows(md.chunk_rows), .slots = which.states(), .ctl = md.ctl, .tile = tile, .small = which == .chunk_small };
         var prefix: [16]u8 = undefined;
         // Where a slot of the state keeps the last token's streams.
         const last = hp.reach() * hp.hc * hp.dim * 4;
@@ -1132,7 +1152,7 @@ pub const Model = struct {
         }
         b.prefix = "";
         // A chunk stops at the state it leaves: the tokens after it read the logits.
-        if (which != .chunk) {
+        if (which != .chunk and which != .chunk_small) {
             try b.readout("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight");
         } else if (hp.mtp) {
             try b.streams(true, null);
@@ -1154,9 +1174,11 @@ pub const Model = struct {
         const pos = st.ids.items.len;
         std.debug.assert(ids.len >= 1 and ids.len <= md.chunk_rows and keep < ids.len and keep % gdn_block == 0 and (keep == 0 or ids.len > max_rows));
         if (pos + ids.len > md.ctx) return error.ContextFull;
-        const which = Program.of(ids.len);
+        var which = Program.of(ids.len);
+        // Without matrix units a short chunk's experts have a few rows each, and a dequant pass costs more than it saves.
+        if (which == .chunk and ids.len <= small_chunk_rows and !md.nax) which = .chunk_small;
         // A chunk starts from the first slot.
-        if (which == .chunk and st.cur != 0) st.restore(md, st.recurrent(md, st.cur), pos);
+        if ((which == .chunk or which == .chunk_small) and st.cur != 0) st.restore(md, st.recurrent(md, st.cur), pos);
 
         const c = hp.compress;
         const ctl = &md.ctl.as(Ctl)[0];

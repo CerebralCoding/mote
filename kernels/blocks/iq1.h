@@ -10,11 +10,13 @@ inline void gg_iq1_group(uint idx, uint l, float dl, float base, thread O &o) {
 
 template <typename O>
 inline void deq_iq1_s(const device uint8_t *b, uint ib, thread O &o) {
-    const device uint8_t *qs = b + 2 + 4 * ib;
-    const uint qh = uint(b[34 + 2 * ib]) | (uint(b[35 + 2 * ib]) << 8);
-    const float dl = gg_half(b, 0) * float(2 * ((qh >> 12) & 7) + 1);
+    // A block is 50 bytes, so it starts 2-aligned: its scale, the unit's grid bytes and high bits load as halves.
+    const device ushort *h = (const device ushort *)b;
+    const uint qs = uint(h[1 + 2 * ib]) | (uint(h[2 + 2 * ib]) << 16);
+    const uint qh = h[17 + ib];
+    const float dl = float(as_type<half>(h[0])) * float(2 * ((qh >> 12) & 7) + 1);
     const float base = dl * ((qh & 0x8000) ? -1.125f : -0.875f);
-    for (uint l = 0; l < 4; l++) gg_iq1_group(uint(qs[l]) | (((qh >> (3 * l)) & 7) << 8), l, dl, base, o);
+    for (uint l = 0; l < 4; l++) gg_iq1_group(((qs >> (8 * l)) & 0xFF) | (((qh >> (3 * l)) & 7) << 8), l, dl, base, o);
 }
 
 template <typename O>
