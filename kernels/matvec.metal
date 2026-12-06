@@ -25,6 +25,10 @@ struct Pick {
 #define MV_ROWS 1
 #define MV_BANK (size_t(pick[z].id) * N * ROWB)
 #define MV_X (x + size_t(z / XDIV) * XS)
+#elif SPLIT_M
+#define MV_ROWS 1
+#define MV_BANK 0
+#define MV_X (x + size_t(z) * XS)
 #else
 #define MV_ROWS M
 #define MV_BANK 0
@@ -52,7 +56,11 @@ kernel void matvec(const device uint8_t *w [[buffer(0)]], const device float *x 
 #if PAIR
     const device uint8_t *mv_up = up + MV_BANK;
 #endif
+#if COAL_K
+#include "matvec_k.h"
+#else
 #include "matvec.h"
+#endif
     if (lid != 0) return;
     for (uint r = 0; r < RPT; r += 1 + PAIR) {
         const uint row = MV_ROW(r);

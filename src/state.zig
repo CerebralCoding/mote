@@ -98,14 +98,15 @@ pub const Slot = struct {
         var time: f32 = 1;
         self.runs += 1;
         var probe = self.runs % 16 == 0;
+        const cost: f32 = if (md.dev.dynamicCaching()) draft_cost else 0.65;
         if (md.hp.mtp) while (n < ids.len and st.ids.items.len + n < md.ctx) : (n += 1) {
             chance *= self.comes[n - 1];
-            if (chance * time < draft_cost * tokens) {
+            if (chance * time < cost * tokens) {
                 if (!probe) break;
                 probe = false;
             }
             tokens += chance;
-            time += draft_cost;
+            time += cost;
             ids[n] = try md.draft(st, ids[n - 1], n - 1);
         };
         try md.forward(st, ids[0..n], 0, true);

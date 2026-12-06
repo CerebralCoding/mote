@@ -114,13 +114,23 @@ pub const Device = struct {
         return utf8(msg(Id, msg(Id, self.dev, "architecture", .{}), "name", .{}));
     }
 
-    /// Whether the GPU has the matrix units the chunk family's kernels run on: generation 17 (M5) on.
-    pub fn matrixUnits(self: Device) bool {
+    /// The Apple GPU architecture generation number (13 = M1, 14 = M2, 15 = M3, 16 = M4, 17 = M5).
+    pub fn gpuGen(self: Device) usize {
         const arch = self.architecture();
-        const at = (std.mem.indexOf(u8, arch, "gpu_g") orelse return false) + 5;
+        const at = (std.mem.indexOf(u8, arch, "gpu_g") orelse return 0) + 5;
         var end = at;
         while (end < arch.len and std.ascii.isDigit(arch[end])) end += 1;
-        return (std.fmt.parseInt(usize, arch[at..end], 10) catch 0) >= 17;
+        return std.fmt.parseInt(usize, arch[at..end], 10) catch 0;
+    }
+
+    /// Whether the GPU has Dynamic Caching (M3 / generation 15 on): M1/M2 have smaller static threadgroup limits.
+    pub fn dynamicCaching(self: Device) bool {
+        return self.gpuGen() >= 15;
+    }
+
+    /// Whether the GPU has the matrix units the chunk family's kernels run on: generation 17 (M5) on.
+    pub fn matrixUnits(self: Device) bool {
+        return self.gpuGen() >= 17;
     }
 
     pub fn maxBufferLength(self: Device) usize {

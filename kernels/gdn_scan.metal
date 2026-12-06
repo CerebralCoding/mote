@@ -60,6 +60,175 @@ kernel void gdn_scan(const device half *gin [[buffer(0)]], const device float *g
     threadgroup float gam[C];
     threadgroup float wl[C];
 
+#if SGS == 8
+    // 256-thread (8-simdgroup) path for M1/M2 GPUs whose maxTotalThreadsPerThreadgroup is below 1,024.
+    const uint rh = sg / 4, cq = sg % 4;
+    const uint rb = sg / 2, ch = sg % 2;
+    const uint q = tid % 8, vd0 = tid / 8;
+
+    const int kcol = int((NK + key) * DK), qcol = int(key * DK), vcol = int((2 * NK + t) * DK);
+    device float *st = state + size_t(t) * DK * DK;
+    device float *kt = kept + size_t(t) * DK * DK;
+    device half *sht = work + size_t(t) * DK * DK;
+    device half *u0 = work + size_t(NV) * DK * DK + size_t(t) * 2 * C * DK;
+    device half *u1 = u0 + C * DK;
+    device float *rt = (device float *)(work + size_t(NV) * (DK + 2 * C) * DK) + size_t(t) * C * DK;
+
+    tensor<device half, dextents<int, 2>, tensor_inline> G((device half *)gin, dextents<int, 2>(CH, rows));
+    tensor<device half, dextents<int, 2>, tensor_inline> SH(sht, dextents<int, 2>(DK, DK));
+    tensor<threadgroup half, dextents<int, 2>, tensor_inline> BM((threadgroup half *)bm, dextents<int, 2>(C, C));
+    tensor<device half, dextents<int, 2>, tensor_inline> U0(u0, dextents<int, 2>(DK, C));
+    tensor<device half, dextents<int, 2>, tensor_inline> U1(u1, dextents<int, 2>(DK, C));
+
+    constexpr auto d1 = matmul2d_descriptor(32, 32, DK, false, true, true);
+    constexpr auto d2 = matmul2d_descriptor(16, 32, DK, false, true, true);
+    constexpr auto d3 = matmul2d_descriptor(32, 32, C, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto d4 = matmul2d_descriptor(32, 32, C, true, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d1, execution_simdgroup> op1;
+    matmul2d<d2, execution_simdgroup> op2;
+    matmul2d<d3, execution_simdgroup> op3;
+    matmul2d<d4, execution_simdgroup> op4;
+
+    auto a1 = G.slice<DK, 32>(0, 0);
+    auto a2 = G.slice<DK, 16>(0, 0);
+    auto l3 = BM.slice<C, 32>(0, 0);
+    auto r3 = U0.slice<32, C>(0, 0);
+    auto l4 = U1.slice<32, C>(0, 0);
+    auto r4 = G.slice<32, C>(0, 0);
+    auto cp = op3.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(l3)>, metal::remove_addrspace_t<decltype(r3)>, float>();
+    auto cg = op2.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a2)>, metal::remove_addrspace_t<decltype(a1)>, float>();
+    auto cs = op4.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(l4)>, metal::remove_addrspace_t<decltype(r4)>, float>();
+
+    uint row32[R32], col32[R32], row16[R16], col16[R16];
+    for (uint g = 0; g < R32; g++) {
+        const auto at = cs.get_multidimensional_index(RUN * g);
+        col32[g] = uint(at[0]);
+        row32[g] = uint(at[1]);
+    }
+    for (uint g = 0; g < R16; g++) {
+        const auto at = cg.get_multidimensional_index(RUN * g);
+        col16[g] = uint(at[0]);
+        row16[g] = uint(at[1]);
+    }
+
+    for (uint e = tid; e < DK * DK; e += 256) sht[e] = half(st[e]);
+    uint m0 = 0, lo = 0, hi = min(uint(C), keep);
+    STAGE(0, lo, hi)
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    while (lo < n) {
+        const float last = gam[C - 1];
+        if (lo == keep) for (uint e = tid; e < DK * DK; e += 256) kt[e] = st[e];
+        // P = K S^T
+        {
+            auto ta = G.slice<DK, 32>(kcol, int(m0 + 32 * rh));
+            auto tb = SH.slice<DK, 32>(0, int(32 * cq));
+            op1.run(ta, tb, cp);
+            for (uint g = 0; g < R32; g++) {
+                const uint r = 32 * rh + row32[g], d = 32 * cq + col32[g];
+                const FR p = gam[r] * GETR(cp, g);
+                const FR v = FR(*(const device HR *)(gin + size_t(m0 + r) * CH + vcol + d));
+                *(device FR *)(rt + r * DK + d) = bs[r] * (v - p);
+            }
+        }
+        // A = K K^T and B = Q K^T
+        {
+            auto tk = G.slice<DK, 32>(kcol, int(m0 + 32 * ch));
+            auto ta_k = G.slice<DK, 16>(kcol, int(m0 + 16 * rb));
+            op2.run(ta_k, tk, cg);
+            for (uint g = 0; g < R16; g++) {
+                const uint r = 16 * rb + row16[g], j = 32 * ch + col16[g];
+                const FR w = exp(gs[r] - *(const threadgroup FR *)&gs[j]) * GETR(cg, g);
+                const UR js = j + RUN_IOTA;
+                const FR a = select(FR(0.0f), bs[r] * w, js < r);
+                for (uint e = 0; e < RUN; e++) am[j + e][r] = a[e];
+            }
+            auto ta_q = G.slice<DK, 16>(qcol, int(m0 + 16 * rb));
+            op2.run(ta_q, tk, cg);
+            for (uint g = 0; g < R16; g++) {
+                const uint r = 16 * rb + row16[g], j = 32 * ch + col16[g];
+                const FR w = exp(gs[r] - *(const threadgroup FR *)&gs[j]) * GETR(cg, g);
+                const UR js = j + RUN_IOTA;
+                *(threadgroup HR *)&bm[r][j] = HR(select(FR(0.0f), w, js <= r));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+        for (uint pass = 0; pass < 4; pass++) {
+            const uint vd = vd0 + 32 * pass;
+            float4 u[2];
+            for (uint w = 0; w < 2; w++) {
+                const device float *from = rt + (8 * q + 4 * w) * DK + vd;
+                u[w] = float4(from[0], from[DK], from[2 * DK], from[3 * DK]);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < C - 1; j++) {
+                const float uj = simd_shuffle(u[j % 8 / 4][j % 4], ushort((lane & ~7u) | (j / 8)));
+                const threadgroup float4 *a4 = (const threadgroup float4 *)&am[j][8 * q];
+                u[0] -= a4[0] * uj;
+                u[1] -= a4[1] * uj;
+            }
+            for (uint w = 0; w < 2; w++) {
+                const uint i = 8 * q + 4 * w;
+                const half4 plain = half4(u[w]);
+                const half4 aged = half4(u[w] * *(const threadgroup float4 *)&wl[i]);
+                for (uint e = 0; e < 4; e++) {
+                    u0[(i + e) * DK + vd] = plain[e];
+                    u1[(i + e) * DK + vd] = aged[e];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+
+        // R = Q S^T + B U
+        {
+            auto ta = G.slice<DK, 32>(qcol, int(m0 + 32 * rh));
+            auto tb = SH.slice<DK, 32>(0, int(32 * cq));
+            op1.run(ta, tb, cp);
+            for (uint g = 0; g < R32; g++) {
+                const uint r = 32 * rh + row32[g];
+                SETR(cp, g, gam[r] * GETR(cp, g))
+            }
+            auto tl = BM.slice<C, 32>(0, int(32 * rh));
+            auto tr = U0.slice<32, C>(int(32 * cq), 0);
+            op3.run(tl, tr, cp);
+            for (uint g = 0; g < R32; g++) {
+                const uint r = m0 + 32 * rh + row32[g];
+                if (LIVE(r, lo, hi)) *(device FR *)(out + (size_t(r) * NV + t) * DK + 32 * cq + col32[g]) = GETR(cp, g);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        // S = last * S + U'^T K (16 tiles across 8 simdgroups, two passes)
+        for (uint p = 0; p < 2; p++) {
+            const uint v = 8 * p + sg;
+            const uint rv = v / 4, ck = v % 4;
+            for (uint g = 0; g < R32; g++) {
+                const uint at = (32 * rv + row32[g]) * DK + 32 * ck + col32[g];
+                SETR(cs, g, last * *(const device FR *)(st + at))
+            }
+            auto tl = U1.slice<32, C>(int(32 * rv), 0);
+            auto tr = G.slice<32, C>(kcol + int(32 * ck), int(m0));
+            op4.run(tl, tr, cs);
+            for (uint g = 0; g < R32; g++) {
+                const uint at = (32 * rv + row32[g]) * DK + 32 * ck + col32[g];
+                const FR s = GETR(cs, g);
+                *(device FR *)(st + at) = s;
+                *(device HR *)(sht + at) = HR(s);
+            }
+        }
+        if (hi % C != 0 && hi < n) {
+            lo = hi;
+            hi = min(m0 + C, n);
+        } else {
+            m0 += C;
+            lo = m0;
+            hi = min(m0 + C, keep > m0 ? keep : n);
+        }
+        if (lo < n) STAGE(m0, lo, hi)
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+}
+#else
     // This simdgroup's parts. 0-15: a tile of S (value dims 32 rv.., key dims 32 ck..). 0-7: a tile of P = K S^T
     // and 16-23 one of R = Q S^T (tokens 32 rh.., value dims 32 cq..). 8-15 and 24-31: 16 rows (16 rb..) by 32
     // columns (32 ch..) of K K^T and Q K^T.
@@ -222,3 +391,4 @@ kernel void gdn_scan(const device half *gin [[buffer(0)]], const device float *g
     }
     if (holds) for (uint g = 0; g < R32; g++) *(device FR *)(st + (32 * rv + row32[g]) * DK + 32 * ck + col32[g]) = GETR(cs, g);
 }
+#endif

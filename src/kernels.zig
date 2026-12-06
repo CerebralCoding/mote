@@ -137,20 +137,25 @@ pub const Kernels = struct {
     /// 3 the gate rows (`.swiglu`) or the other weight (`pair`), 4 the picks.
     pub fn matvec(self: *Kernels, o: Mat) !Launch {
         std.debug.assert(o.m >= 1 and (o.picks > 0 or o.m <= MATVEC_MAX_ROWS) and o.k % unitElems(o.ty) == 0);
-        // Activation rows one instance multiplies at once: every token's for a plain weight, one pick's for a bank.
-        const rows: usize = if (o.picks > 0) 1 else o.m;
+        // M1/M2 (no Dynamic Caching) thrash L1 on stride-256B x reads and spill on multi-row plain matvecs: use
+        // coalesced 16-lanes/block K-quant matvec (kernels/matvec_k.h) and split M across grid.z for wide batches.
+        const dyn = self.dev.dynamicCaching();
         const unit = unitElems(o.ty);
+        const coal_k = !dyn and o.picks == 0 and (o.ty == .q4_k or o.ty == .q5_k or o.ty == .q6_k) and o.k % 256 == 0;
+        const split_m = !dyn and o.picks == 0 and (if (coal_k) o.m > 4 else if (unit == 32) o.m > 2 else o.m > 1);
+        // Activation rows one instance multiplies at once: every token's for a plain weight, one pick's for a bank.
+        const rows: usize = if (o.picks > 0 or split_m) 1 else o.m;
         // The column-major walk: 32-weight units, a row of at least 32 of them, few activation rows.
-        const cols = unit == 32 and rows <= 2 and o.k / 32 >= SIMD_WIDTH;
+        const cols = !coal_k and unit == 32 and rows <= 2 and o.k / 32 >= SIMD_WIDTH;
         // Weight rows per simdgroup: a thread keeps rows x per running sums, held to ~16 floats so they stay in
         // registers; small weights are latency bound, so fewer rows a simdgroup put more of them in flight.
-        var rpt: usize = if (o.picks > 0) GATHER_RPT else if (cols) 2 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
+        var rpt: usize = if (o.picks > 0) GATHER_RPT else if (coal_k) (if (rows == 1) 4 else 2) else if (cols) 2 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
         // Weight rows in all: a pair's are the two weights' by turns, so no less than two a simdgroup.
         const n = o.n << @intFromBool(o.pair);
         const least: usize = if (o.pair) 2 else 1;
         while (o.picks == 0 and rpt > least and n / rpt < MIN_SIMDGROUPS) rpt /= 2;
         rpt = @max(rpt, least);
-        const sgs: usize = if (o.picks == 0) SIMDGROUPS else if (self.dev.matrixUnits()) GATHER_SIMDGROUPS else GATHER_SIMDGROUPS_SIMD;
+        const sgs: usize = if (o.picks > 0) (if (self.dev.matrixUnits()) GATHER_SIMDGROUPS else GATHER_SIMDGROUPS_SIMD) else if (coal_k) (if (rows <= 2) 4 else 2) else SIMDGROUPS;
         var macros: std.ArrayList(Macro) = .empty;
         defer macros.deinit(self.gpa);
         try macros.appendSlice(self.gpa, &.{
@@ -161,11 +166,13 @@ pub const Kernels = struct {
             .{ .name = "HC", .value = @intCast(o.hc) },         .{ .name = "LOW", .value = @intCast(o.low) },
             .{ .name = "PICKS", .value = @intCast(o.picks) },   .{ .name = "XDIV", .value = @intCast(if (o.own_rows) 1 else @max(o.picks, 1)) },
             .{ .name = "PAIR", .value = @intFromBool(o.pair) },
+            .{ .name = "SPLIT_M", .value = @intFromBool(split_m) },
+            .{ .name = "COAL_K", .value = @intFromBool(coal_k) },
         });
         if (o.os != 0) try macros.append(self.gpa, .{ .name = "OS", .value = @intCast(o.os) });
-        if (wantsSlices(unit, o.k)) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
+        if (!coal_k and wantsSlices(unit, o.k)) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
         const p = try self.get("matvec", macros.items);
-        return .{ .pipeline = p, .groups = .{ 1, (n + rpt * sgs - 1) / (rpt * sgs), if (o.picks > 0) o.m * o.picks else 1 }, .group = .{ SIMD_WIDTH, sgs, 1 } };
+        return .{ .pipeline = p, .groups = .{ 1, (n + rpt * sgs - 1) / (rpt * sgs), if (o.picks > 0) o.m * o.picks else if (split_m) o.m else 1 }, .group = .{ SIMD_WIDTH, sgs, 1 } };
     }
 
     /// A hyper-connection's read (kernels/hc_mix.metal): buffers 0 the up projection, 1 the low-rank rows, 2 the
