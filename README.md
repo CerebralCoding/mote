@@ -71,6 +71,7 @@ One reply is generated at a time; other requests wait their turn.
 |---|---|
 | `--ctx N` | context in tokens, 131072 by default |
 | `--no-mtp` | no speculative decoding |
+| `--no-vision` | do not load the vision tower: text only, and its 0.9 GB goes to context |
 | `--mmproj <file>` | the vision tower, when it is not beside the model or one directory up |
 | `--no-agent` | serve the API instead of the agent |
 | `--port N` | the API's port, 8080 by default |

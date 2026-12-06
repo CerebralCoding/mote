@@ -23,7 +23,7 @@ const out = os.out;
 const default_ctx = 131072;
 
 const usage =
-    \\usage: mote [model.gguf] [--ctx N] [--no-mtp] [--mmproj <mmproj.gguf>] [--no-agent [--port N]]
+    \\usage: mote [model.gguf] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--no-agent [--port N]]
     \\         a coding agent in this terminal, on Qwen4-35B-A3B: it reads, writes and edits files and runs commands
     \\         --no-agent: the OpenAI chat completions API instead, on port 8080 unless --port says otherwise
     \\         without a model: the best pack found on this Mac, or one of unsloth's, downloaded
@@ -60,6 +60,7 @@ pub fn main(init: std.process.Init) !void {
     var path: ?[]const u8 = null;
     var ctx: usize = default_ctx;
     var mtp = true;
+    var vision_on = true;
     var port: u16 = 8080;
     var in_agent = true;
     var mmproj: ?[]const u8 = null;
@@ -70,6 +71,8 @@ pub fn main(init: std.process.Init) !void {
             path = arg;
         } else if (std.mem.eql(u8, arg, "--no-mtp")) {
             mtp = false;
+        } else if (std.mem.eql(u8, arg, "--no-vision")) {
+            vision_on = false;
         } else if (std.mem.eql(u8, arg, "--no-agent")) {
             in_agent = false;
         } else {
@@ -84,12 +87,12 @@ pub fn main(init: std.process.Init) !void {
             } else return out("{s}", .{usage});
         }
     }
-    return serve(gpa, path, if (in_agent) null else port, ctx, mtp, mmproj);
+    return serve(gpa, path, if (in_agent) null else port, ctx, mtp, vision_on, mmproj);
 }
 
 /// The model at `named`, or the one models.zig picks, as the agent's or behind the API on `port`. `mmproj`: its
 /// vision tower, else one found near it serves.
-fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: usize, mtp: bool, mmproj: ?[]const u8) !void {
+fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: usize, mtp: bool, vision_on: bool, mmproj: ?[]const u8) !void {
     const path = named orelse try models.pick(gpa);
     // The pack's name: its first file's, less the shard count and the extension.
     var pack = std.fs.path.stem(path);
@@ -117,7 +120,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: usize, mtp
     };
     // The agent's one conversation takes one slot; the API's clients may hold several.
     try server.cache.warm(if (port == null) 1 else server.cache.slots.len);
-    if (mmproj orelse try findTower(gpa, path)) |file| {
+    if (if (vision_on) mmproj orelse try findTower(gpa, path) else null) |file| {
         if (vision.Tower.load(gpa, md.dev, &md.ker, file, md.hp.dim)) |t| {
             server.tower = t;
             md.image_pad = try tok.special("<|image_pad|>");
