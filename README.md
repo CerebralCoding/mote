@@ -78,7 +78,7 @@ One reply is generated at a time; other requests wait their turn.
 
 ## Memory
 
-The GPU holds the pack's first shard. The second shard, the n-gram table, is read from disk as it is needed. On top of the weights the agent takes about 9 GB at the default context and the server about 19 GB, since it keeps four conversations. A smaller `--ctx` lowers both.
+The GPU holds the pack's first shard. The second shard, the n-gram table, is read from disk as it is needed. On top of the weights the agent takes about 9 GB at the default context and the server about 19 GB, since it keeps four conversations. A smaller `--ctx` lowers both. On a Mac with less memory the prompt is prefilled in shorter chunks (down to 512 tokens, 8192 where memory allows), which trades some prefill speed for memory.
 
 ## Performance
 

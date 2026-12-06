@@ -52,7 +52,7 @@ pub const Slot = struct {
         // A forward ends where a mark goes: the next multiple of `interval`, a token before the end, and `tail`
         // before that unless it is a chunk forward, which keeps the state at its last block boundary up to there
         // (none: no mark, the forward's start being that close).
-        var end = @min(at + model.chunk_rows, (at / interval + 1) * interval, prompt.len);
+        var end = @min(at + md.chunk_rows, (at / interval + 1) * interval, prompt.len);
         const last = prompt.len - 1;
         if (at < last) end = @min(end, last);
         const stop = last -| tail;
@@ -160,7 +160,7 @@ pub const Cache = struct {
     /// weights are slow the first time the GPU takes them, which is now rather than in a request. A slot left out
     /// takes its memory when a conversation first needs it.
     pub fn warm(self: *Cache, count: usize) !void {
-        const ids = try gpa.alloc(u32, @min(model.chunk_rows + 1, self.md.ctx));
+        const ids = try gpa.alloc(u32, @min(self.md.chunk_rows + 1, self.md.ctx));
         defer gpa.free(ids);
         for (ids, 0..) |*id, i| id.* = @intCast(1000 + 7 * i);
         for (self.slots[0..count], 0..) |*s, i| {

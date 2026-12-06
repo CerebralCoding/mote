@@ -17,7 +17,16 @@ pub const max_rows = kernels.MATVEC_MAX_ROWS;
 /// Tokens the chunk family's GatedDeltaNet recurrence takes at a time (kernels/gdn_scan.metal): where it can leave
 /// its state.
 pub const gdn_block = 64;
-pub const chunk_rows = 8192;
+/// Most rows a chunk forward can take: kernels/model.h's MAX_ROWS, which sizes `Ctl`. A Mac with little memory runs
+/// shorter chunks (`Model.chunk_rows`).
+pub const max_chunk_rows = 8192;
+/// Shortest chunk worth running, and the step the length is rounded down by.
+const min_chunk_rows = 512;
+const chunk_step = 256;
+/// Bytes of scratch a chunk row takes, measured (538 KB), and the share of the GPU's working set the load aims to
+/// stay under: past it the machine swaps.
+const scratch_row_bytes = 560 << 10;
+const working_set_share = 0.8;
 /// Copies of the recurrent state a conversation holds (kernels/model.h `cur`): a forward of up to this many rows
 /// can be cut back to any of them, which is how drafted tokens are checked.
 pub const slots = 4;
@@ -59,11 +68,11 @@ pub const Ctl = extern struct {
     n: u32,
     keep: u32,
     cur: u32,
-    ids: [chunk_rows]u32,
-    cos: [chunk_rows][rope_pairs]f32,
-    sin: [chunk_rows][rope_pairs]f32,
-    block_cos: [chunk_rows][rope_pairs]f32,
-    block_sin: [chunk_rows][rope_pairs]f32,
+    ids: [max_chunk_rows]u32,
+    cos: [max_chunk_rows][rope_pairs]f32,
+    sin: [max_chunk_rows][rope_pairs]f32,
+    block_cos: [max_chunk_rows][rope_pairs]f32,
+    block_sin: [max_chunk_rows][rope_pairs]f32,
 };
 
 pub const Hparams = struct {
@@ -230,6 +239,12 @@ pub const State = struct {
     idx_k: Buf,
     idx_b: Buf,
 
+    /// What `init` allocates.
+    pub fn bytes(md: *const Model) usize {
+        const hp = md.hp;
+        return slots * (hp.gdnState() + hp.histBytes()) + md.ctx * (2 * hp.kvStride() + hp.idxStride()) * 2 + md.ctx / hp.compress * hp.idxStride() * 2;
+    }
+
     pub fn init(md: *const Model) !State {
         const hp = md.hp;
         return .{
@@ -342,7 +357,7 @@ const Program = enum(usize) {
         return if (n <= slots) @enumFromInt(n - 1) else if (n <= max_rows) .few else .chunk;
     }
 
-    fn rows(p: Program) usize {
+    fn rows(p: Program, chunk_rows: usize) usize {
         return switch (p) {
             .draft, .chain => 1,
             .few => max_rows,
@@ -357,7 +372,7 @@ const Program = enum(usize) {
     }
 };
 
-/// Activations of one forward, `chunk_rows` rows each (the logits: `max_rows`).
+/// Activations of one forward, `Model.chunk_rows` rows each (the logits: `max_rows`).
 const Scratch = struct {
     h: Buf,
     hn: Buf,
@@ -422,6 +437,8 @@ pub const Model = struct {
     hp: Hparams,
     /// Tokens a conversation may hold.
     ctx: usize,
+    /// Tokens a chunk forward takes: as many as the memory leaves room for, at most `max_chunk_rows`.
+    chunk_rows: usize = max_chunk_rows,
     dev: metal.Device,
     ker: kernels.Kernels,
     /// The mapped shards as buffers, in windows: Metal caps a buffer's length, and a shard may be longer.
@@ -481,7 +498,7 @@ pub const Model = struct {
             .head_ctl = try dev.buffer(@sizeOf(Ctl)),
             .inv_freq = undefined,
             .nax = dev.matrixUnits(),
-            .ngram_rows = try gpa.alloc(u64, chunk_rows * hp.ple_heads),
+            .ngram_rows = try gpa.alloc(u64, max_chunk_rows * hp.ple_heads),
             .profile = if (std.c.getenv("MOTE_PROFILE") != null) @splat(.empty) else null,
         };
         for (&md.inv_freq, 0..) |*f, i| {
@@ -489,6 +506,7 @@ pub const Model = struct {
         }
         try md.wrapShards();
         try md.loadParams();
+        md.fitChunkRows();
         try md.allocScratch();
         (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
         return md;
@@ -548,9 +566,17 @@ pub const Model = struct {
         return t.n_dims == 1 or std.mem.endsWith(u8, name, "conv1d.weight");
     }
 
+    /// Sets `chunk_rows` to what is left of the working set after what is allocated and one conversation's state.
+    fn fitChunkRows(md: *Model) void {
+        const budget: usize = @intFromFloat(@as(f64, @floatFromInt(md.dev.recommendedMaxWorkingSetSize())) * working_set_share);
+        const taken = md.dev.currentAllocatedSize() + State.bytes(md);
+        const rows = (budget -| taken) / scratch_row_bytes;
+        md.chunk_rows = std.math.clamp(rows / chunk_step * chunk_step, min_chunk_rows, max_chunk_rows);
+    }
+
     fn allocScratch(md: *Model) !void {
         const hp = md.hp;
-        const r = chunk_rows;
+        const r = md.chunk_rows;
         const streams = hp.hc * hp.dim;
         // The largest weight a chunk forward multiplies whole: the token embedding and the output head stay out.
         var widest: usize = 0;
@@ -1056,7 +1082,7 @@ pub const Model = struct {
             var total: f64 = 0;
             for (table.values()) |t| total += t.seconds;
             const p: Program = @enumFromInt(i);
-            std.debug.print("forwards ({s} {d}): {d:.0}, {d:.3} ms of GPU each\n", .{ std.enums.tagName(Program, p) orelse "rows", p.rows(), forwards, total * 1000 / forwards });
+            std.debug.print("forwards ({s} {d}): {d:.0}, {d:.3} ms of GPU each\n", .{ std.enums.tagName(Program, p) orelse "rows", p.rows(md.chunk_rows), forwards, total * 1000 / forwards });
             for (table.keys(), table.values()) |name, t| {
                 std.debug.print("  {s:<28} {d:>5.1} calls {d:>7.3} ms {d:>5.1}%\n", .{ name, @as(f64, @floatFromInt(t.calls)) / forwards, t.seconds * 1000 / forwards, t.seconds * 100 / total });
             }
@@ -1078,7 +1104,7 @@ pub const Model = struct {
         if (md.programs[@intFromEnum(which)]) |p| return p;
         const hp = md.hp;
         const s = &md.scratch;
-        var b = Builder{ .md = md, .m = which.rows(), .slots = which.states(), .ctl = md.ctl };
+        var b = Builder{ .md = md, .m = which.rows(md.chunk_rows), .slots = which.states(), .ctl = md.ctl };
         var prefix: [16]u8 = undefined;
         // Where a slot of the state keeps the last token's streams.
         const last = hp.reach() * hp.hc * hp.dim * 4;
@@ -1120,13 +1146,13 @@ pub const Model = struct {
         return md.programs[@intFromEnum(which)].?;
     }
 
-    /// Runs `ids` (at most `chunk_rows`) through the trunk on top of `st`, appending them to it. Of up to `max_rows`
+    /// Runs `ids` (at most `md.chunk_rows`) through the trunk on top of `st`, appending them to it. Of up to `max_rows`
     /// ids, row i's logits are then readable through `top`. A forward of more can leave the recurrent state as it
     /// stood ahead of row `keep`, a multiple of `gdn_block`, in the scratch's `kept_gdn` and `kept_hist` (0: no).
     pub fn forward(md: *Model, st: *State, ids: []const u32, keep: usize) !void {
         const hp = md.hp;
         const pos = st.ids.items.len;
-        std.debug.assert(ids.len >= 1 and ids.len <= chunk_rows and keep < ids.len and keep % gdn_block == 0 and (keep == 0 or ids.len > max_rows));
+        std.debug.assert(ids.len >= 1 and ids.len <= md.chunk_rows and keep < ids.len and keep % gdn_block == 0 and (keep == 0 or ids.len > max_rows));
         if (pos + ids.len > md.ctx) return error.ContextFull;
         const which = Program.of(ids.len);
         // A chunk starts from the first slot.

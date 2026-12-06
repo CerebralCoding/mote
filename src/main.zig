@@ -306,7 +306,7 @@ fn logits(gpa: std.mem.Allocator, path: []const u8, ids_path: []const u8, rows: 
     var at: usize = 0;
     while (at < ids.items.len) {
         const left = ids.items.len - at;
-        const n = if (left > printed) @min(rows, model.chunk_rows, left - printed) else if (chunks) 1 else @min(rows, left);
+        const n = if (left > printed) @min(rows, md.chunk_rows, left - printed) else if (chunks) 1 else @min(rows, left);
         t0 = os.nowNs();
         try md.forward(&st, ids.items[at..][0..n], 0);
         std.debug.print("forward {d} rows: {d:.1} ms\n", .{ n, os.msSince(t0) });
