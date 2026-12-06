@@ -410,6 +410,8 @@ const Scratch = struct {
     ex_hidden: Buf,
     ex_out: Buf,
     ngrams: Buf,
+    /// The token embedding's rows of a forward's ids, then of the MTP head's (`stageEmbd`).
+    embd_rows: Buf,
     emb: Buf,
     ple_key: Buf,
     ple_value: Buf,
@@ -453,8 +455,9 @@ pub const Model = struct {
     /// Every 1-D tensor and conv kernel as f32, and where each starts.
     params: Buf,
     param_at: std.StringHashMapUnmanaged(usize) = .empty,
-    /// The n-gram table, read a row at a time.
+    /// The n-gram table and the token embedding, read a row at a time.
     table: gguf.Tensor,
+    embd: gguf.Tensor,
     scratch: Scratch,
     /// The control blocks: a forward's, and the MTP head's, whose rows sit a token back in its history.
     ctl: Buf,
@@ -490,6 +493,7 @@ pub const Model = struct {
         const dev = try metal.Device.init();
         const table = file.tensors.get("per_layer_token_embd.weight") orelse return error.MissingTensor;
         if (table.dims[0] != hp.ple_row or table.ty.blockElems() > hp.ple_row) return error.UnsupportedModel;
+        const embd = file.tensors.get("token_embd.weight") orelse return error.MissingTensor;
 
         md.* = .{
             .gpa = gpa,
@@ -501,6 +505,7 @@ pub const Model = struct {
             .windows = &.{},
             .params = undefined,
             .table = table,
+            .embd = embd,
             .scratch = undefined,
             .ctl = try dev.buffer(@sizeOf(Ctl)),
             .head_ctl = try dev.buffer(@sizeOf(Ctl)),
@@ -522,8 +527,12 @@ pub const Model = struct {
 
     /// Every shard a kernel reads from as no-copy buffers over its mapping, its pages touched once here so the
     /// first forward does not pay for them (PLAN.md, stage 0). A window ends between two tensors, so none is split.
-    /// The n-gram table's rows are copied from its mapping.
+    /// The n-gram table's rows and the token embedding's are copied from the mapping (the embedding stays if it is
+    /// the output head too), and an MTP head left off is not wrapped: the GPU holds what it reads, and no more.
     fn wrapShards(md: *Model) !void {
+        var head: [16]u8 = undefined;
+        const mtp = try std.fmt.bufPrint(&head, "blk.{d}.", .{md.hp.layers});
+        const tied = !md.file.tensors.contains("output.weight");
         const page = std.heap.pageSize();
         const cap = md.dev.maxBufferLength() / page * page;
         var spans: std.ArrayList(Span) = .empty;
@@ -533,7 +542,9 @@ pub const Model = struct {
         for (md.file.maps, 0..) |map, shard| {
             spans.clearRetainingCapacity();
             for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
-                if (t.shard == shard and !std.mem.eql(u8, name, "per_layer_token_embd.weight")) try spans.append(md.gpa, .{ .start = @intCast(t.offset), .end = @intCast(t.offset + t.data.len) });
+                if (t.shard != shard or std.mem.eql(u8, name, "per_layer_token_embd.weight")) continue;
+                if ((!tied and std.mem.eql(u8, name, "token_embd.weight")) or (!md.hp.mtp and std.mem.startsWith(u8, name, mtp))) continue;
+                try spans.append(md.gpa, .{ .start = @intCast(t.offset), .end = @intCast(t.offset + t.data.len) });
             }
             std.mem.sort(Span, spans.items, {}, Span.before);
             var i: usize = 0;
@@ -627,6 +638,7 @@ pub const Model = struct {
             .ex_hidden = try f(d, r * hp.picks * hp.ffn),
             .ex_out = try f(d, r * hp.picks * hp.dim),
             .ngrams = try d.buffer(r * hp.ple_heads * kernels.rowBytes(md.table.ty, hp.ple_row)),
+            .embd_rows = try d.buffer(2 * r * kernels.rowBytes(md.embd.ty, hp.dim)),
             .emb = try f(d, r * hp.ple_heads * hp.ple_row),
             .ple_key = try f(d, r * streams),
             .ple_value = try f(d, r * hp.dim),
@@ -1074,12 +1086,11 @@ pub const Model = struct {
             const md = b.md;
             const hp = md.hp;
             const s = &md.scratch;
-            const embd = try md.weight("token_embd.weight");
             // Where a slot of the state keeps the last token's streams.
             const tail = hp.reach() * hp.hc * hp.dim * 4;
             const slot = mac("SLOT", hp.histBytes() / 4);
             // The embeddings go where a block's output does: none is waiting there.
-            try b.rows(embd.ty, hp.dim, 1, true, .{ .index = 0, .src = .{ .fixed = embd.buf }, .off = embd.off }, s.y);
+            try b.rows(md.embd.ty, hp.dim, 1, true, .{ .index = 0, .src = .{ .fixed = s.embd_rows }, .off = md.chunk_rows * kernels.rowBytes(md.embd.ty, hp.dim) }, s.y);
             try b.kernel("mtp_in", &.{ mac("DIM", hp.dim), mac("HC", hp.hc), mac("HALF", @intFromBool(b.m > max_rows)), mac("DRAFT", @intFromBool(drafting)), slot }, .{ 1, 0, 1 }, .{ wide, 1, 1 }, &.{
                 fx(0, s.y), fx(1, s.h), before, try b.param(3, "nextn.enorm.weight"), try b.param(4, "nextn.hnorm.weight"), fx(5, s.eh), fx(6, if (drafting) b.ctl else md.ctl),
             });
@@ -1095,10 +1106,11 @@ pub const Model = struct {
             try b.readout("nextn.hc_head_norm.weight", "nextn.hc_head_down.weight", "nextn.hc_head_up.weight", true);
         }
 
-        /// kernels/rows.metal: rows of `k` weights as f32, `copies` times side by side.
-        fn rows(b: *Builder, ty: quants.GgmlType, k: usize, copies: usize, by_id: bool, src: Bind, out: Buf) !void {
+        /// kernels/rows.metal: rows of `k` weights as f32, `copies` times side by side. `ids`: the rows are the
+        /// control block's ids', none for an image's token.
+        fn rows(b: *Builder, ty: quants.GgmlType, k: usize, copies: usize, ids: bool, src: Bind, out: Buf) !void {
             const unit: usize = if (ty.isQuantized()) ty.unitElems() else 4;
-            try b.kernel("rows", &.{ mac("TY", @backingInt(ty)), mac("K", k), mac("COPIES", copies), mac("IDS", @intFromBool(by_id)) }, .{ (k / unit + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{
+            try b.kernel("rows", &.{ mac("TY", @backingInt(ty)), mac("K", k), mac("COPIES", copies), mac("IDS", @intFromBool(ids)) }, .{ (k / unit + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{
                 src, fx(1, out), fx(2, b.ctl),
             });
         }
@@ -1167,8 +1179,7 @@ pub const Model = struct {
             md.programs[@intFromEnum(which)] = try b.steps.toOwnedSlice(md.gpa);
             return md.programs[@intFromEnum(which)].?;
         }
-        const embd = try md.weight("token_embd.weight");
-        try b.rows(embd.ty, hp.dim, hp.hc, true, .{ .index = 0, .src = .{ .fixed = embd.buf }, .off = embd.off }, s.h);
+        try b.rows(md.embd.ty, hp.dim, hp.hc, true, fx(0, s.embd_rows), s.h);
         for (0..hp.layers) |layer| {
             b.prefix = try std.fmt.bufPrint(&prefix, "blk.{d}.", .{layer});
             var pending = layer > 0;
@@ -1256,6 +1267,7 @@ pub const Model = struct {
             head.pos = @intCast(pos + first - 1);
             head.n = @intCast(rows);
             for (head.ids[0..rows], ids[first..]) |*to, id| to.* = md.plain(id);
+            md.stageEmbd(head.ids[0..rows], true);
             @memcpy(head.cos[0..rows], ctl.cos[first..ids.len]);
             @memcpy(head.sin[0..rows], ctl.sin[first..ids.len]);
             for (0..rows) |r| {
@@ -1264,6 +1276,7 @@ pub const Model = struct {
             }
         }
         md.stageNgrams(st.ids.items, ids);
+        md.stageEmbd(ids, false);
         try md.run(which, st, pos, ids.len, logits);
         try st.ids.appendSlice(md.gpa, ids);
         st.cur = @intCast(@min(ids.len, which.states()) - 1);
@@ -1281,6 +1294,7 @@ pub const Model = struct {
         // The streams before: the trunk's, in the state's slot, then the head's own, where it left them.
         ctl.cur = if (ahead == 0) st.cur else 0;
         ctl.ids[0] = token;
+        md.stageEmbd(ctl.ids[0..1], true);
         // A reply is text: `token` is one place past the state's last, and past each draft before it.
         const n = st.ids.items.len;
         const next = (try md.place(null, st.where.items[n - 1], token))[0];
@@ -1437,12 +1451,33 @@ pub const Model = struct {
         }
     }
 
-    /// Touches every page of the n-gram table, so that a row is a copy from memory: on its own thread, as a table
-    /// not in the file cache yet is tens of gigabytes to read.
+    /// The token embedding's rows of `ids` into the staging buffer, the MTP head's half of it if `head`: an image's
+    /// token has none (`rows` leaves its row alone). Copied in parallel, as `stageNgrams` does.
+    fn stageEmbd(md: *Model, ids: []const u32, head: bool) void {
+        const Job = struct {
+            md: *Model,
+            ids: []const u32,
+            to: []u8,
+            fn copy(ctx: ?*anyopaque, i: usize) callconv(.c) void {
+                const j: *const @This() = @ptrCast(@alignCast(ctx));
+                const row = kernels.rowBytes(j.md.embd.ty, j.md.hp.dim);
+                if (j.ids[i] >> 31 != 0) return;
+                @memcpy(j.to[i * row ..][0..row], j.md.embd.data[j.ids[i] * row ..][0..row]);
+            }
+        };
+        const row = kernels.rowBytes(md.embd.ty, md.hp.dim);
+        var job = Job{ .md = md, .ids = ids, .to = md.scratch.embd_rows.bytes()[@intFromBool(head) * md.chunk_rows * row ..] };
+        dispatch_apply_f(ids.len, null, &job, Job.copy);
+    }
+
+    /// Touches every page of the n-gram table and the token embedding, so that a row is a copy from memory: on its
+    /// own thread, as a table not in the file cache yet is tens of gigabytes to read.
     fn warmTable(md: *const Model) void {
         var touched: u64 = 0;
-        var at: usize = 0;
-        while (at < md.table.data.len) : (at += std.heap.pageSize()) touched += md.table.data[at];
+        for ([_][]const u8{ md.embd.data, md.table.data }) |data| {
+            var at: usize = 0;
+            while (at < data.len) : (at += std.heap.pageSize()) touched += data[at];
+        }
         std.mem.doNotOptimizeAway(touched);
     }
 
