@@ -1,45 +1,57 @@
 // A hyper-connection's read over a chunk on the matrix units, the streams mixed down to one:
 //   x[m][i] = the mean over the HC streams s of sigmoid(low[m] . up[s DIM + i]) * hn[m][s DIM + i]
-// A threadgroup is 32 rows by 32 dims: each of its HC simdgroups multiplies one stream's part, and the parts add
-// up in threadgroup memory. `a` is the rows' low-rank values, `up` the weight (dequant) and `hn` the normed
-// streams, all halfs; x is written as floats and as the halfs the chunk family's linears take.
-// Macros: DIM, HC, LOW.
+// A threadgroup is 64 rows by 64 dims (2x2 simdgroups, each owning a 32x32 tile): each simdgroup loops over the
+// HC streams in registers with zero threadgroup memory and zero barriers, vectorizing hn loads and x/xh stores
+// in runs of RUN elements. Macros: DIM, HC, LOW, RUN.
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include "model.h"
 using namespace mpp::tensor_ops;
 
+#define R32 (32 / RUN)
+
 kernel void hc_tile(const device half *a [[buffer(0)]], const device half *up [[buffer(1)]],
                     const device half *hn [[buffer(2)]], device float *x [[buffer(3)]],
                     device half *xh [[buffer(4)]], const device Ctl *ctl [[buffer(5)]],
-                    uint3 group [[threadgroup_position_in_grid]], uint s [[simdgroup_index_in_threadgroup]],
-                    uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float part[HC][32 * 32];
+                    uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) {
     const uint rows = ctl->n;
-    const uint m0 = group.y * 32;
-    const uint i0 = group.x * 32;
+    const uint m0 = group.y * 64 + (sg / 2) * 32;
+    const uint i0 = group.x * 64 + (sg % 2) * 32;
+    if (m0 >= rows) return;
     constexpr auto desc = matmul2d_descriptor(32, 32, LOW, false, true, true);
     matmul2d<desc, execution_simdgroup> op;
     tensor<device half, dextents<int, 2>, tensor_inline> A((device half *)a, dextents<int, 2>(LOW, int(rows)));
     tensor<device half, dextents<int, 2>, tensor_inline> B((device half *)up, dextents<int, 2>(LOW, HC * DIM));
     auto ta = A.slice(0, int(m0));
-    auto tb = B.slice(0, int(s * DIM + i0));
-    auto sums = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ta)>, metal::remove_addrspace_t<decltype(tb)>, float>();
-    op.run(ta, tb, sums);
-    _Pragma("clang loop unroll(full)")
-    for (uint16_t e = 0; e < sums.get_capacity(); e++) {
-        if (!sums.is_valid_element(e)) continue;
-        const auto at = sums.get_multidimensional_index(e);
-        const uint m = m0 + uint(at[1]);
-        if (m >= rows) continue;
-        part[s][uint(at[1]) * 32 + uint(at[0])] = sigmoid(sums[e]) * float(hn[(size_t(m) * HC + s) * DIM + i0 + uint(at[0])]);
+    auto tb0 = B.slice(0, int(i0));
+    auto sums = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ta)>, metal::remove_addrspace_t<decltype(tb0)>, float>();
+
+    uint row[R32], col[R32];
+    FR acc[R32];
+    for (uint g = 0; g < R32; g++) {
+        const auto at = sums.get_multidimensional_index(RUN * g);
+        col[g] = uint(at[0]);
+        row[g] = uint(at[1]);
+        acc[g] = FR(0.0f);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint c = tid; c < 32 * 32; c += 32 * HC) {
-        const uint m = m0 + c / 32;
+
+    for (uint s = 0; s < HC; s++) {
+        auto tb = B.slice(0, int(s * DIM + i0));
+        op.run(ta, tb, sums);
+        for (uint g = 0; g < R32; g++) {
+            const uint m = m0 + row[g];
+            if (m >= rows) continue;
+            const FR h = FR(*(const device HR *)(hn + (size_t(m) * HC + s) * DIM + i0 + col[g]));
+            acc[g] += sigmoid(GETR(sums, g)) * h;
+        }
+    }
+
+    const float inv = 1.0f / float(HC);
+    for (uint g = 0; g < R32; g++) {
+        const uint m = m0 + row[g];
         if (m >= rows) continue;
-        float v = 0;
-        for (uint j = 0; j < HC; j++) v += part[j][c];
-        x[size_t(m) * DIM + i0 + c % 32] = v / HC;
-        xh[size_t(m) * DIM + i0 + c % 32] = half(v / HC);
+        const FR v = acc[g] * inv;
+        const size_t o = size_t(m) * DIM + i0 + col[g];
+        *(device FR *)(x + o) = v;
+        *(device HR *)(xh + o) = HR(v);
     }
 }

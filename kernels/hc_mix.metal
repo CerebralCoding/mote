@@ -14,6 +14,23 @@
 kernel void hc_mix(const device uint8_t *w [[buffer(0)]], const device float *a [[buffer(1)]],
                    const device float *hn [[buffer(2)]], device float *out [[buffer(3)]], GG_ARGS) {
     GG_STAGE
+#if (HC * (K / UNIT)) == 32 && ((K / UNIT) & ((K / UNIT) - 1)) == 0 && (HC & (HC - 1)) == 0
+    const uint lid = thread_index_in_simdgroup;
+    const uint i = threadgroup_position_in_grid.y * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup;
+    if (i >= DIM) return;
+    constexpr uint mv_units = K / UNIT;
+    const uint s = lid / mv_units;
+    const uint u = lid % mv_units;
+    GgDot<float, M, XS> o = {a + u * UNIT, {0}};
+    DEQ_AT(w, i + s * DIM, u / UPB, u % UPB, o);
+    for (uint m = 0; m < M; m++) {
+        float dot = o.acc[m].x + o.acc[m].y + o.acc[m].z + o.acc[m].w;
+        for (uint off = 1; off < mv_units; off <<= 1) dot += simd_shuffle_xor(dot, ushort(off));
+        float v = u == 0 ? sigmoid(dot) * hn[(m * HC + s) * DIM + i] : 0.0f;
+        for (uint off = mv_units; off < 32; off <<= 1) v += simd_shuffle_xor(v, ushort(off));
+        if (lid == 0) out[m * DIM + i] = v / HC;
+    }
+#else
 #include "matvec.h"
     const uint i = mv_first / RPT;
     if (lid != 0 || i >= DIM) return;
@@ -22,4 +39,5 @@ kernel void hc_mix(const device uint8_t *w [[buffer(0)]], const device float *a 
         for (uint s = 0; s < HC; s++) v += sigmoid(sum[s][m]) * hn[(m * HC + s) * DIM + i];
         out[m * DIM + i] = v / HC;
     }
+#endif
 }

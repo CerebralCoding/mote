@@ -21,18 +21,32 @@
 #ifndef MV_WEIGHT
 #define MV_WEIGHT(j) mv_w
 #endif
+#ifndef KSG
+#define KSG 1
+#endif
 const uint lid = thread_index_in_simdgroup;
+#if KSG > 1
+const uint mv_first = threadgroup_position_in_grid.y;
+#else
 const uint mv_first = (threadgroup_position_in_grid.y * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup) * RPT;
+#endif
 const uint mv_units = K / UNIT;
 const device uint8_t *mv_w = MV_W;
 const device float *mv_x = MV_X;
 float sum[RPT][MV_ROWS] = {{0}};
-#if COLS
+#if KSG > 1
+for (uint u = simdgroup_index_in_threadgroup * threads_per_simdgroup + lid; u < mv_units; u += KSG * threads_per_simdgroup) {
+    if (MV_ROW(0) >= N) break;
+    GgDot<float, MV_ROWS, XS> o = {mv_x + u * UNIT, {0}};
+    DEQ_AT(MV_WEIGHT(0), MV_ROW(0), u / UPB, u % UPB, o);
+    for (uint m = 0; m < MV_ROWS; m++) sum[0][m] += o.acc[m].x + o.acc[m].y + o.acc[m].z + o.acc[m].w;
+}
+#elif COLS
 for (uint u = lid; u < mv_units; u += threads_per_simdgroup) {
     float4 xr[MV_ROWS * (UNIT / 4)];
     for (uint m = 0; m < MV_ROWS; m++) {
         const device float *xm = mv_x + m * XS + u * UNIT;
-        for (uint i = 0; i < UNIT / 4; i++) xr[m * (UNIT / 4) + i] = float4(xm[4 * i], xm[4 * i + 1], xm[4 * i + 2], xm[4 * i + 3]);
+        for (uint i = 0; i < UNIT / 4; i++) xr[m * (UNIT / 4) + i] = *(const device float4 *)(xm + 4 * i);
     }
     for (uint r = 0; r < RPT; r++) {
         if (MV_ROW(r) >= N) break;
@@ -54,3 +68,18 @@ for (uint i = lid; i < RPT * mv_units; i += threads_per_simdgroup) {
 for (uint r = 0; r < RPT; r++) {
     for (uint m = 0; m < MV_ROWS; m++) sum[r][m] = simd_sum(sum[r][m]);
 }
+#if KSG > 1
+threadgroup float mv_part[KSG][MV_ROWS];
+if (lid == 0) {
+    for (uint m = 0; m < MV_ROWS; m++) mv_part[simdgroup_index_in_threadgroup][m] = sum[0][m];
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (simdgroup_index_in_threadgroup != 0) return;
+if (lid == 0) {
+    for (uint m = 0; m < MV_ROWS; m++) {
+        float tot = 0;
+        for (uint s = 0; s < KSG; s++) tot += mv_part[s][m];
+        sum[0][m] = tot;
+    }
+}
+#endif

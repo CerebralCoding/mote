@@ -22,8 +22,9 @@ pub const gdn_block = 64;
 pub const max_chunk_rows = 8192;
 /// Shortest chunk worth running, and the step the length is rounded down by.
 const min_chunk_rows = 512;
-/// Chunks up to this long run `chunk_small` where there are no matrix units.
+/// Chunks up to this long run `chunk_small` (qgemm without matrix units; split-K NAX GEMM on matrix units).
 const small_chunk_rows = 256;
+const nax_small_chunk_rows = 768;
 const chunk_step = 256;
 /// Bytes of scratch a chunk row takes, measured (538 KB), and the share of the GPU's working set the load aims to
 /// stay under: past it the machine swaps.
@@ -778,7 +779,7 @@ pub const Model = struct {
         fn gemm(b: *Builder, wt: Weight, x: Buf, o: anytype, out: Buf) !void {
             const md = b.md;
             const s = &md.scratch;
-            const direct = b.small and wt.k % 64 == 0;
+            const direct = b.small and !md.nax and wt.k % 64 == 0;
             if (!direct) try b.add("dequant", try md.ker.dequantHalf(wt.ty, wt.k * wt.rows), &.{ .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off }, fx(1, s.wh) });
             // x and the normed streams come as halfs from the kernels that made them.
             const a = if (o.halfs) x else if (x.id == s.x.id) s.xh else if (x.id == s.hn.id) s.hn else s.ah;
@@ -800,6 +801,31 @@ pub const Model = struct {
                 b.last().rows = .{ .axis = 1, .per = tr, .mul = o.per };
                 return;
             }
+            // On short NAX chunks, small-N / large-K projections leave most GPU cores idle: split K into s.ex_out.
+            if (b.small and md.nax and o.per == 1 and @intFromEnum(o.act) <= @intFromEnum(kernels.Act.swiglu) and wt.rows % 4 == 0) {
+                const cfg: ?struct { sk: usize, tm: usize, tn: usize, sgs: usize } =
+                    if (wt.k >= 8192 and wt.rows <= 512) .{ .sk = 8, .tm = 32, .tn = 32, .sgs = 2 }
+                    else if (wt.k >= 2048 and wt.rows <= 256) .{ .sk = 8, .tm = 32, .tn = 32, .sgs = 1 }
+                    else if (wt.k >= 2048 and wt.rows <= 512) .{ .sk = 4, .tm = 32, .tn = 32, .sgs = 2 }
+                    else if (wt.k >= 4096 and wt.rows <= 2048) .{ .sk = 4, .tm = 32, .tn = 64, .sgs = 2 }
+                    else null;
+                if (cfg) |c| if (wt.k % (c.sk * 64) == 0 and c.sk * nax_small_chunk_rows * wt.rows * 4 <= s.ex_out.len()) {
+                    try b.add(wt.leaf, try md.ker.gemmSplitK(wt.k, wt.rows, c.tm, c.tn, c.sgs, c.sk, o.per), &.{ fx(0, a), fx(1, s.wh), fx(2, s.ex_out), fx(4, b.ctl) });
+                    b.last().rows = .{ .axis = 1, .per = c.tm, .mul = o.per };
+                    var rbinds: [4]Bind = undefined;
+                    var rnb: usize = 2;
+                    rbinds[0] = fx(0, s.ex_out);
+                    rbinds[1] = fx(1, out);
+                    if (o.gate) |g| {
+                        rbinds[rnb] = fx(2, g);
+                        rnb += 1;
+                    }
+                    rbinds[rnb] = fx(3, b.ctl);
+                    try b.add("gemm_reduce", try md.ker.gemmReduce(wt.rows, c.sk, o.act, md.hp.hc, md.hp.low, o.half_out, o.per), rbinds[0 .. rnb + 1]);
+                    b.last().rows = .{ .axis = 1, .per = 1, .mul = o.per };
+                    return;
+                };
+            }
             try b.add(wt.leaf, try md.ker.gemm(wt.k, wt.rows, o.act, md.hp.hc, md.hp.low, o.half_out, o.per), binds[0 .. nb + 1]);
             b.last().rows = .{ .axis = 1, .per = kernels.GEMM_ROWS, .mul = o.per };
         }
@@ -817,10 +843,10 @@ pub const Model = struct {
             if (b.m > max_rows) {
                 try b.add("dequant", try md.ker.dequantHalf(u.ty, u.k * u.rows), &.{ .{ .index = 0, .src = .{ .fixed = u.buf }, .off = u.off }, fx(1, s.wh) });
                 try b.kernel("to_half", &.{ mac("K", hp.low), mac("XS", dn.rows) }, .{ (hp.low / 4 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.low), fx(1, s.ah), fx(2, b.ctl) });
-                try b.kernel("hc_tile", &.{ mac("DIM", hp.dim), mac("HC", hp.hc), mac("LOW", hp.low) }, .{ hp.dim / 32, 0, 1 }, .{ 32 * hp.hc, 1, 1 }, &.{
+                try b.kernel("hc_tile", &.{ mac("DIM", hp.dim), mac("HC", hp.hc), mac("LOW", hp.low), md.ker.run() }, .{ hp.dim / 64, 0, 1 }, .{ 128, 1, 1 }, &.{
                     fx(0, s.ah), fx(1, s.wh), fx(2, s.hn), fx(3, s.x), fx(4, s.xh), fx(5, b.ctl),
                 });
-                b.last().rows.?.per = 32;
+                b.last().rows.?.per = 64;
                 return;
             }
             try b.add("hc_mix", try md.ker.hcMix(u.ty, hp.low, hp.dim, hp.hc, b.m, dn.rows), &.{
@@ -845,10 +871,11 @@ pub const Model = struct {
                 binds[nb + 1] = fx(4, s.hn);
                 nb += 2;
             }
+            const threads: usize = if (b.m > max_rows) 128 else @min(wide, hp.dim / 4);
             try b.kernel("hc", &.{
                 mac("DIM", hp.dim),                mac("HC", hp.hc), mac("ADD", @intFromBool(add_y)), mac("NORM", @intFromBool(norm != null)),
-                mac("XS", hp.low + hp.hc), mac("LOW", hp.low), mac("HALF", @intFromBool(b.m > max_rows)),
-            }, .{ hp.hc, 0, 1 }, .{ if (b.m > max_rows) 128 else wide, 1, 1 }, binds[0..nb]);
+                mac("XS", hp.low + hp.hc), mac("LOW", hp.low), mac("HALF", @intFromBool(b.m > max_rows)), mac("THREADS", threads),
+            }, .{ hp.hc, 0, 1 }, .{ threads, 1, 1 }, binds[0..nb]);
         }
 
         fn gdn(b: *Builder, index: usize) !void {
@@ -869,8 +896,7 @@ pub const Model = struct {
                     try b.param(5, "ssm_dt.bias"), fx(6, s.gin),                         fx(7, s.gb),             fx(8, b.ctl),
                 });
                 try b.kernel("gdn_keep", &macros, .{ (ch + 63) / 64, 1, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.qkvz), sl(1, .gdn, conv_state), fx(2, b.ctl), .{ .index = 3, .src = .{ .fixed = s.kept_gdn }, .off = conv_state } });
-                const gdn_sgs: usize = if (md.dev.dynamicCaching()) 32 else 8;
-                try b.kernel("gdn_scan", &(macros ++ .{ md.ker.run(), mac("SGS", gdn_sgs) }), .{ 1, hp.nv, 1 }, .{ 32 * gdn_sgs, 1, 1 }, &.{ fx(0, s.gin), fx(1, s.gb), sl(2, .gdn, state), fx(3, s.gdn_out), fx(4, b.ctl), .{ .index = 5, .src = .{ .fixed = s.kept_gdn }, .off = state }, fx(6, s.gdn_work) });
+                try b.kernel("gdn_scan", &(macros ++ .{md.ker.run()}), .{ hp.dk / 32, hp.nv, 1 }, .{ 256, 1, 1 }, &.{ fx(0, s.gin), fx(1, s.gb), sl(2, .gdn, state), fx(3, s.gdn_out), fx(4, b.ctl), .{ .index = 5, .src = .{ .fixed = s.kept_gdn }, .off = state }, fx(6, s.gdn_work) });
                 try b.kernel("gdn_gate", &macros, .{ hp.nv, 0, 1 }, .{ hp.dk, 1, 1 }, &.{ fx(0, s.gdn_out), fx(1, s.qkvz), try b.param(2, "ssm_norm.weight"), fx(3, b.ctl), fx(4, s.ah) });
                 return b.linear(try b.w("ssm_out.weight"), s.ah, s.y, .{ .halfs = true });
             }
@@ -878,7 +904,8 @@ pub const Model = struct {
             try b.kernel("gdn_conv", &([_]Macro{ mac("CH", ch), mac("TAPS", hp.taps), mac("XS", qkvz.rows) } ++ slot), .{ (ch + 63) / 64, 1, 1 }, .{ 64, 1, 1 }, &.{
                 fx(0, s.qkvz), try b.param(1, "ssm_conv1d.weight"), sl(2, .gdn, conv_state), fx(3, b.ctl),
             });
-            try b.kernel("gdn_step", &([_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("XS", qkvz.rows) } ++ slot), .{ hp.nv, 1, 1 }, .{ hp.dk, 1, 1 }, &.{
+            const gdn_lanes: usize = @min(4, wide / hp.dk);
+            try b.kernel("gdn_step", &([_]Macro{ mac("NK", hp.nk), mac("NV", hp.nv), mac("DK", hp.dk), mac("XS", qkvz.rows), mac("LANES", gdn_lanes) } ++ slot), .{ hp.nv, 1, 1 }, .{ hp.dk * gdn_lanes, 1, 1 }, &.{
                 fx(0, s.qkvz),                         fx(1, s.ba),        try b.param(2, "ssm_a"),  try b.param(3, "ssm_dt.bias"),
                 try b.param(4, "ssm_norm.weight"), sl(5, .gdn, state), fx(6, s.gdn_out), fx(7, b.ctl),
             });
@@ -905,8 +932,9 @@ pub const Model = struct {
             // QSA: every token's indexer key joins the history; past the budget, each row picks the blocks it attends.
             try b.linear(try b.w("indexer.k_proj.weight"), s.x, s.ik, .{});
             if (!keys) {
+                const from = b.steps.items.len;
                 try b.linear(try b.w("indexer.q_proj.weight"), s.x, s.iq, .{});
-                b.last().when = .sparse;
+                for (b.steps.items[from..]) |*step| step.when = .sparse;
             }
             try b.kernel("qsa_prep", &qsa, .{ if (keys) 1 else hp.idx_heads + 1, 0, 1 }, .{ hp.idx_dim, 1, 1 }, &.{
                 fx(0, s.iq),     fx(1, s.ik),          try b.param(2, "indexer.q_norm.weight"), try b.param(3, "indexer.k_norm.weight"),
@@ -1118,7 +1146,6 @@ pub const Model = struct {
         for (0..Program.count) |i| {
             const p: Program = @enumFromInt(i);
             if ((p == .draft or p == .chain) and !md.hp.mtp) continue;
-            if (p == .chunk_small and md.nax) continue;
             _ = try md.program(p);
         }
     }
@@ -1194,8 +1221,8 @@ pub const Model = struct {
         std.debug.assert(ids.len >= 1 and ids.len <= md.chunk_rows and keep < ids.len and (keep == 0 or ids.len > max_rows));
         if (pos + ids.len > md.ctx) return error.ContextFull;
         var which = Program.of(ids.len);
-        // Without matrix units a short chunk's experts have a few rows each, and a dequant pass costs more than it saves.
-        if (which == .chunk and ids.len <= small_chunk_rows and !md.nax) which = .chunk_small;
+        const small_cap: usize = if (md.nax) nax_small_chunk_rows else small_chunk_rows;
+        if (which == .chunk and ids.len <= small_cap) which = .chunk_small;
         // A chunk starts from the first slot.
         if ((which == .chunk or which == .chunk_small) and st.cur != 0) st.restore(md, st.recurrent(md, st.cur), pos);
 
@@ -1374,13 +1401,40 @@ pub const Model = struct {
                 }
             }
         }
-        dispatch_apply_f(ids.len * hp.ple_heads, null, md, copyNgram);
-    }
-
-    fn copyNgram(ctx: ?*anyopaque, i: usize) callconv(.c) void {
-        const md: *Model = @ptrCast(@alignCast(ctx));
-        const row = kernels.rowBytes(md.table.ty, md.hp.ple_row);
-        @memcpy(md.scratch.ngrams.bytes()[i * row ..][0..row], md.table.data[md.ngram_rows[i] * row ..][0..row]);
+        const Ctx = struct {
+            dst: [*]u8,
+            src: [*]const u8,
+            rows: []const u64,
+            row: usize,
+            heads: usize,
+        };
+        var ctx = Ctx{
+            .dst = md.scratch.ngrams.bytes().ptr,
+            .src = md.table.data.ptr,
+            .rows = md.ngram_rows,
+            .row = kernels.rowBytes(md.table.ty, hp.ple_row),
+            .heads = hp.ple_heads,
+        };
+        if (ids.len <= 8) {
+            dispatch_apply_f(ids.len * hp.ple_heads, null, &ctx, struct {
+                fn work(p: ?*anyopaque, i: usize) callconv(.c) void {
+                    const c: *const Ctx = @ptrCast(@alignCast(p));
+                    @memcpy(c.dst[i * c.row ..][0..c.row], c.src[c.rows[i] * c.row ..][0..c.row]);
+                }
+            }.work);
+        } else {
+            // Chunk by token so dispatch_apply_f avoids tens of thousands of tiny callbacks and objc_msgSend calls.
+            dispatch_apply_f(ids.len, null, &ctx, struct {
+                fn work(p: ?*anyopaque, m: usize) callconv(.c) void {
+                    const c: *const Ctx = @ptrCast(@alignCast(p));
+                    const base = m * c.heads;
+                    for (0..c.heads) |h| {
+                        const i = base + h;
+                        @memcpy(c.dst[i * c.row ..][0..c.row], c.src[c.rows[i] * c.row ..][0..c.row]);
+                    }
+                }
+            }.work);
+        }
     }
 
     /// Touches every page of the n-gram table, so that a row is a copy from memory: on its own thread, as a table

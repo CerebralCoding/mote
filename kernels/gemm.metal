@@ -8,7 +8,11 @@
 #include "model.h"
 using namespace mpp::tensor_ops;
 
-#if HOUT
+#ifndef SK
+#define SK 1
+#endif
+
+#if HOUT && SK == 1
 #define OT half
 #else
 #define OT float
@@ -23,19 +27,56 @@ inline float erf_(float x) {
 
 kernel void gemm(const device half *a [[buffer(0)]], const device half *b [[buffer(1)]],
                  device OT *out [[buffer(2)]],
-#if ACT == 2 || ACT >= 4
+#if SK == 1 && (ACT == 2 || ACT >= 4)
                  const device float *aux [[buffer(3)]],
 #endif
                  const device Ctl *ctl [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]]) {
     const int rows = int(ctl->n) * PER;
+#if SK > 1
+    constexpr int KSLICE = K / SK;
+    constexpr auto desc = matmul2d_descriptor(TM, TN, KSLICE, false, true, true);
+    const int k0 = int(group.z) * KSLICE;
+#else
     constexpr auto desc = matmul2d_descriptor(TM, TN, int(dynamic_extent), false, true, true);
+    const int k0 = 0;
+#endif
     matmul2d<desc, execution_simdgroups<SGS>> op;
     tensor<device half, dextents<int, 2>, tensor_inline> A((device half *)a, dextents<int, 2>(K, rows));
     tensor<device half, dextents<int, 2>, tensor_inline> B((device half *)b, dextents<int, 2>(K, N));
-    auto ta = A.slice(0, int(group.y) * TM);
-    auto tb = B.slice(0, int(group.x) * TN);
+    auto ta = A.slice(k0, int(group.y) * TM);
+    auto tb = B.slice(k0, int(group.x) * TN);
     auto sums = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ta)>, metal::remove_addrspace_t<decltype(tb)>, float>();
     op.run(ta, tb, sums);
+#if SK > 1
+    device float *dst = out + size_t(group.z) * size_t(rows) * N;
+#endif
+#if defined(RUN) && (N % RUN == 0) && (ACT <= 2)
+    typedef vec<OT, RUN> OTR;
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t g = 0; g < sums.get_capacity() / RUN; g++) {
+        if (!sums.is_valid_element(RUN * g)) continue;
+        const auto at = sums.get_multidimensional_index(RUN * g);
+        const uint n = group.x * TN + uint(at[0]);
+        const uint m = group.y * TM + uint(at[1]);
+        if (n >= N || m >= uint(rows)) continue;
+        const size_t o = size_t(m) * N + n;
+        FR v = GETR(sums, g);
+#if SK > 1
+        *(device FR *)(dst + o) = v;
+#else
+#if ACT == 1
+        const UR ns = n + RUN_IOTA;
+        const FR scaled = v / float(HC);
+        const FR sig = sigmoid(scaled);
+        v = select(2.0f * sig, scaled * sig, ns < uint(LOW));
+#elif ACT == 2
+        const FR ax = *(const device FR *)(aux + o);
+        v *= ax * sigmoid(ax);
+#endif
+        *(device OTR *)(out + o) = OTR(v);
+#endif
+    }
+#else
     _Pragma("clang loop unroll(full)")
     for (uint16_t i = 0; i < sums.get_capacity(); i++) {
         if (!sums.is_valid_element(i)) continue;
@@ -45,6 +86,9 @@ kernel void gemm(const device half *a [[buffer(0)]], const device half *b [[buff
         if (n >= N || m >= uint(rows)) continue;
         const size_t o = size_t(m) * N + n;
         float v = sums[i];
+#if SK > 1
+        dst[o] = v;
+#else
 #if ACT == 1
         v = n < LOW ? silu(v / HC) : 2.0f * sigmoid(v / HC);
 #elif ACT == 2
@@ -60,5 +104,7 @@ kernel void gemm(const device half *a [[buffer(0)]], const device half *b [[buff
         v += out[o];
 #endif
         out[o] = OT(v);
+#endif
     }
+#endif
 }

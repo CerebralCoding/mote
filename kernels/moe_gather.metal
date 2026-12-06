@@ -85,17 +85,17 @@ kernel void moe_gather(const device half *x [[buffer(0)]], const device uint8_t 
 #endif
     }
 #else
-    threadgroup half wt[2][WR * WS];
-    const int r0 = max(32 * sg, shift), r1 = min(32 * sg + 32, shift + live);
-    constexpr auto desc = matmul2d_descriptor(32, 32, KS, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr int SG_ROWS = TR / 4;
+    threadgroup half wt[WR * WS];
+    const int r0 = max(SG_ROWS * sg, shift), r1 = min(SG_ROWS * sg + SG_ROWS, shift + live);
+    constexpr auto desc = matmul2d_descriptor(SG_ROWS, 32, KS, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
     tensor<device half, dextents<int, 2>, tensor_inline> A((device half *)x, dextents<int, 2>(K, max(TR, offs[EXPERTS])));
-    // b<i><h>: half h of the weight rows in copy i of `wt`.
 #define WEIGHTS(name, at) \
     tensor<threadgroup half, dextents<int, 2>, tensor_inline> name##_(at, dextents<int, 2>(KS, 32), array<int, 2>{1, WS}); \
     auto name = name##_.slice<KS, 32>(0, 0);
-    WEIGHTS(b00, wt[0]) WEIGHTS(b01, wt[0] + 32 * WS) WEIGHTS(b10, wt[1]) WEIGHTS(b11, wt[1] + 32 * WS)
-    auto ta0 = A.slice<KS, 32>(0, a0);
+    WEIGHTS(b00, wt) WEIGHTS(b01, wt + 32 * WS)
+    auto ta0 = A.slice<KS, SG_ROWS>(0, a0);
     auto tb0 = b00;
     // The sums over the first 32 weight rows and over the others.
     auto c0 = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ta0)>, metal::remove_addrspace_t<decltype(tb0)>, float>();
@@ -104,23 +104,20 @@ kernel void moe_gather(const device half *x [[buffer(0)]], const device uint8_t 
         c0[i] = 0.0f;
         c1[i] = 0.0f;
     }
-    GgRow<half> o0 = {wt[0] + (tid % WR) * WS + part * UNIT}, o1 = {wt[1] + (tid % WR) * WS + part * UNIT};
-    // A step's weights go to the copy the step before is not multiplying from: one barrier a step.
-#define STEP(U, O, T0, T1) \
-    DEQ_UNIT(we, wr, (U) + part, O); \
-    threadgroup_barrier(mem_flags::mem_threadgroup); \
-    if (r0 < r1) { \
-        auto ta = A.slice<KS, 32>((U) * UNIT, a0 + 32 * sg); \
-        op.run(ta, T0, c0); \
-        op.run(ta, T1, c1); \
+    GgRow<half> o0 = {wt + (tid % WR) * WS + part * UNIT};
+    for (uint u = 0; u < K / UNIT; u += 2) {
+        DEQ_UNIT(we, wr, u + part, o0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (r0 < r1) {
+            auto ta = A.slice<KS, SG_ROWS>(u * UNIT, a0 + SG_ROWS * sg);
+            op.run(ta, b00, c0);
+            op.run(ta, b01, c1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint u = 0; u < K / UNIT; u += 4) {
-        STEP(u, o0, b00, b01)
-        STEP(u + 2, o1, b10, b11)
-    }
-    for (uint g = 0; g < 32 / RUN; g++) {
+    for (uint g = 0; g < SG_ROWS / RUN; g++) {
         const auto at = c0.get_multidimensional_index(RUN * g);
-        const int r = 32 * sg + int(at[1]);
+        const int r = SG_ROWS * sg + int(at[1]);
         if (r < r0 || r >= r1) continue;
         const FR v0 = GETR(c0, g), v1 = GETR(c1, g);
         const uint pair = order[a0 + r];

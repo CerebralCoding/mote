@@ -19,10 +19,7 @@ template <typename T>
 struct GgOut {
     device T *out;
     void emit(uint i, float4 v) {
-        out[4 * i] = T(v.x);
-        out[4 * i + 1] = T(v.y);
-        out[4 * i + 2] = T(v.z);
-        out[4 * i + 3] = T(v.w);
+        *(device vec<T, 4> *)(out + 4 * i) = vec<T, 4>(v);
     }
 };
 
@@ -35,8 +32,7 @@ struct GgDot {
     float4 acc[ROWS];
     void emit(uint i, float4 v) {
         for (uint m = 0; m < ROWS; m++) {
-            const device T *xm = x + m * STRIDE + 4 * i;
-            acc[m] += v * float4(xm[0], xm[1], xm[2], xm[3]);
+            acc[m] += v * float4(*(const device vec<T, 4> *)(x + m * STRIDE + 4 * i));
         }
     }
 };

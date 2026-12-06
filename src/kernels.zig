@@ -31,7 +31,7 @@ pub const Act = enum(u8) { none, hc, swiglu, weigh, bias, gelu, gelu_erf, bias_a
 /// simdgroups. 64 x 64 over 4 measured best on an M5 Ultra (58 T multiply-adds a second; 32 x 32 over 1: 50 T).
 pub const GEMM_ROWS = 64;
 /// Rows of an expert a `moeGather` threadgroup takes: its weights are decoded once per that many. On the matrix units:
-pub const MOE_TILE_ROWS = 128;
+pub const MOE_TILE_ROWS = 64;
 /// Without them, on 8x8 simdgroup matrices (kernels/moe_gather.metal NK): a chunk's tile, and a short chunk's, where an
 /// expert has a few rows. A step decodes MOE_SIMD_STEP weights of each weight row.
 pub const MOE_SIMD_TILE_ROWS = 32;
@@ -147,21 +147,30 @@ pub const Kernels = struct {
         const rows: usize = if (o.picks > 0 or split_m) 1 else o.m;
         // The column-major walk: 32-weight units, a row of at least 32 of them, few activation rows.
         const cols = !coal_k and unit == 32 and rows <= 2 and o.k / 32 >= SIMD_WIDTH;
-        // Weight rows per simdgroup: a thread keeps rows x per running sums, held to ~16 floats so they stay in
-        // registers; small weights are latency bound, so fewer rows a simdgroup put more of them in flight.
-        var rpt: usize = if (o.picks > 0) GATHER_RPT else if (coal_k) (if (rows == 1) 4 else 2) else if (cols) 2 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
-        // Weight rows in all: a pair's are the two weights' by turns, so no less than two a simdgroup.
+        const nax = self.dev.matrixUnits();
+        // On wide NAX GPUs, low-N high-K projections (hc_*_down_inject [8192, 260], ffn_gate_inp [2048, 256],
+        // ssm_beta_alpha [2048, 64]) starve cores with 1 simdgroup/row: split K across KSG simdgroups in a threadgroup.
         const n = o.n << @intFromBool(o.pair);
+        const units = o.k / unit;
+        var ksg: usize = 1;
+        if (nax and o.picks == 0 and !o.pair and n < 1024 and units >= 2 * SIMD_WIDTH) {
+            while (ksg < 8 and n * ksg < 2048 and units >= 2 * ksg * SIMD_WIDTH) ksg *= 2;
+        }
+        // Weight rows per simdgroup: a thread keeps rows x per running sums, held to ~16 floats so they stay in
+        // registers; small weights are latency bound, so fewer rows a simdgroup put more of them in flight. On M5
+        // (80 cores), keeping RPT = 1 on striped matvecs maximizes simdgroups in flight and avoids register pressure.
+        var rpt: usize = if (ksg > 1) 1 else if (o.picks > 0) GATHER_RPT else if (coal_k) (if (rows == 1) 4 else 2) else if (cols) 2 else if (nax) 1 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
+        // Weight rows in all: a pair's are the two weights' by turns, so no less than two a simdgroup.
         const least: usize = if (o.pair) 2 else 1;
-        while (o.picks == 0 and rpt > least and n / rpt < MIN_SIMDGROUPS) rpt /= 2;
+        while (ksg == 1 and o.picks == 0 and rpt > least and n / rpt < MIN_SIMDGROUPS) rpt /= 2;
         rpt = @max(rpt, least);
-        const sgs: usize = if (o.picks > 0) (if (self.dev.matrixUnits()) GATHER_SIMDGROUPS else GATHER_SIMDGROUPS_SIMD) else if (coal_k) (if (rows <= 2) 4 else 2) else SIMDGROUPS;
+        const sgs: usize = if (ksg > 1) ksg else if (o.picks > 0) (if (nax) GATHER_SIMDGROUPS else GATHER_SIMDGROUPS_SIMD) else if (coal_k) (if (rows <= 2) 4 else 2) else SIMDGROUPS;
         var macros: std.ArrayList(Macro) = .empty;
         defer macros.deinit(self.gpa);
         try macros.appendSlice(self.gpa, &.{
             .{ .name = "TY", .value = @backingInt(o.ty) },      .{ .name = "K", .value = @intCast(o.k) },
             .{ .name = "N", .value = @intCast(o.n) },           .{ .name = "M", .value = @intCast(o.m) },
-            .{ .name = "RPT", .value = @intCast(rpt) },         .{ .name = "COLS", .value = @intFromBool(cols) },
+            .{ .name = "RPT", .value = @intCast(rpt) },         .{ .name = "COLS", .value = @intFromBool(cols and ksg == 1) },
             .{ .name = "XS", .value = @intCast(if (o.xs == 0) o.k else o.xs) }, .{ .name = "ACT", .value = @intFromEnum(o.act) },
             .{ .name = "HC", .value = @intCast(o.hc) },         .{ .name = "LOW", .value = @intCast(o.low) },
             .{ .name = "PICKS", .value = @intCast(o.picks) },   .{ .name = "XDIV", .value = @intCast(if (o.own_rows) 1 else @max(o.picks, 1)) },
@@ -169,10 +178,12 @@ pub const Kernels = struct {
             .{ .name = "SPLIT_M", .value = @intFromBool(split_m) },
             .{ .name = "COAL_K", .value = @intFromBool(coal_k) },
         });
+        if (ksg > 1) try macros.append(self.gpa, .{ .name = "KSG", .value = @intCast(ksg) });
         if (o.os != 0) try macros.append(self.gpa, .{ .name = "OS", .value = @intCast(o.os) });
         if (!coal_k and wantsSlices(unit, o.k)) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
         const p = try self.get("matvec", macros.items);
-        return .{ .pipeline = p, .groups = .{ 1, (n + rpt * sgs - 1) / (rpt * sgs), if (o.picks > 0) o.m * o.picks else if (split_m) o.m else 1 }, .group = .{ SIMD_WIDTH, sgs, 1 } };
+        const gy: usize = if (ksg > 1) n else (n + rpt * sgs - 1) / (rpt * sgs);
+        return .{ .pipeline = p, .groups = .{ 1, gy, if (o.picks > 0) o.m * o.picks else if (split_m) o.m else 1 }, .group = .{ SIMD_WIDTH, sgs, 1 } };
     }
 
     /// A hyper-connection's read (kernels/hc_mix.metal): buffers 0 the up projection, 1 the low-rank rows, 2 the
@@ -204,8 +215,35 @@ pub const Kernels = struct {
             .{ .name = "LOW", .value = @intCast(low) },     .{ .name = "TM", .value = GEMM_ROWS },
             .{ .name = "TN", .value = @intCast(cols) },     .{ .name = "SGS", .value = @intCast(simdgroups) },
             .{ .name = "HOUT", .value = @intFromBool(half_out) }, .{ .name = "PER", .value = @intCast(per) },
+            self.run(),
         });
         return .{ .pipeline = p, .groups = .{ (n + cols - 1) / cols, 1, 1 }, .group = .{ SIMD_WIDTH * simdgroups, 1, 1 } };
+    }
+
+    /// `gemm` split across `sk` K-slices on the matrix units for short chunks where small N starves wide GPUs:
+    /// writes `sk` partial float tiles into buffer 2, reduced by `gemmReduce`.
+    pub fn gemmSplitK(self: *Kernels, k: usize, n: usize, tm: usize, tn: usize, sgs: usize, sk: usize, per: usize) !Launch {
+        const p = try self.get("gemm", &.{
+            .{ .name = "K", .value = @intCast(k) },       .{ .name = "N", .value = @intCast(n) },
+            .{ .name = "ACT", .value = 0 },               .{ .name = "HC", .value = 0 },
+            .{ .name = "LOW", .value = 0 },               .{ .name = "TM", .value = @intCast(tm) },
+            .{ .name = "TN", .value = @intCast(tn) },     .{ .name = "SGS", .value = @intCast(sgs) },
+            .{ .name = "HOUT", .value = 0 },              .{ .name = "PER", .value = @intCast(per) },
+            .{ .name = "SK", .value = @intCast(sk) },     self.run(),
+        });
+        return .{ .pipeline = p, .groups = .{ (n + tn - 1) / tn, 1, sk }, .group = .{ SIMD_WIDTH * sgs, 1, 1 } };
+    }
+
+    /// Reduces `sk` split-K partial float tiles (kernels/gemm_reduce.metal). Buffers: 0 part, 1 out, 2 aux (`.swiglu`),
+    /// 3 the control block.
+    pub fn gemmReduce(self: *Kernels, n: usize, sk: usize, act: Act, hc: usize, low: usize, half_out: bool, per: usize) !Launch {
+        const p = try self.get("gemm_reduce", &.{
+            .{ .name = "N", .value = @intCast(n) },         .{ .name = "SK", .value = @intCast(sk) },
+            .{ .name = "ACT", .value = @intFromEnum(act) }, .{ .name = "HC", .value = @intCast(hc) },
+            .{ .name = "LOW", .value = @intCast(low) },     .{ .name = "HOUT", .value = @intFromBool(half_out) },
+            .{ .name = "PER", .value = @intCast(per) },
+        });
+        return .{ .pipeline = p, .groups = .{ (n / 4 + 63) / 64, 1, 1 }, .group = .{ 64, 1, 1 } };
     }
 
     /// `gemm` straight off a weight of `ty` where there are no matrix units (kernels/qgemm.metal): no dequant pass.
@@ -249,8 +287,9 @@ pub const Kernels = struct {
     pub fn dequantHalf(self: *Kernels, ty: GgmlType, n: usize) !Launch {
         const unit: usize = if (ty.isQuantized()) ty.unitElems() else 4;
         std.debug.assert(n % unit == 0);
+        const tg: usize = if (self.dev.matrixUnits()) 256 else 1024;
         const p = try self.get("dequant", &.{ .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(n) }, .{ .name = "HALF", .value = 1 }, .{ .name = "STAGE", .value = 1 } });
-        return .{ .pipeline = p, .groups = .{ (n / unit + 1023) / 1024, 1, 1 }, .group = .{ 1024, 1, 1 } };
+        return .{ .pipeline = p, .groups = .{ (n / unit + tg - 1) / tg, 1, 1 }, .group = .{ tg, 1, 1 } };
     }
 
     /// The `n` weights at w as f32: buffers w, out.
