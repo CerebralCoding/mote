@@ -15,14 +15,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Zig
-        run: |
-          curl -sSfL https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz -o zig.tar.xz
-          echo "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d  zig.tar.xz" | shasum -a 256 -c
-          tar xf zig.tar.xz
-          echo "$PWD/zig-aarch64-macos-0.17.1" >> "$GITHUB_PATH"
-
-      # The kernels compile when mote starts, so the build needs no Metal toolchain, and the runner no GPU.
+      # build.sh downloads the pinned Zig. The kernels compile when mote starts, so the build needs no Metal
+      # toolchain, and the runner no GPU.
       - name: Build
         run: |
           ./build.sh release

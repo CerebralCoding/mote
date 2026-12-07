@@ -21,7 +21,7 @@ Or from source: `./build.sh release && ./mote`.
 ## Requirements
 
 - An Apple Silicon Mac on macOS 26 or later
-- [Zig](https://ziglang.org/download/) 0.17, to build from source
+- To build from source, nothing more: `build.sh` downloads Zig 0.17.1 into `.zig-toolchain/` the first time
 
 Developed on an M5 Ultra and checked on an M4 Max and a 16 GB M4 Mac mini. M1 to M3 take the same code path as the M4 but have not been run end to end.
 
