@@ -16,14 +16,14 @@ Or from source: `./build.sh release && ./mote`.
 - Zig and Metal on system frameworks only: no MLX, no llama.cpp, no Python.
 - Reads every GGUF quant unsloth ships, IQ1 to BF16, straight from the file. Blocks are decoded inside the Metal kernels.
 - MTP speculative decoding, images, a prefix cache, tool calls and reasoning.
-- About 6,000 lines of Zig and 2,900 of Metal, plus generated tables. A debug build takes a second.
+- A ~1 MB standalone binary: under 7,000 lines of Zig (~6,850, plus ~3,600 of Metal and generated tables) — for reference, a full inference engine is usually over a million lines of code. A debug build takes a second.
 
 ## Requirements
 
 - An Apple Silicon Mac on macOS 26 or later
 - To build from source, nothing more: `build.sh` downloads Zig 0.17.1 into `.zig-toolchain/` the first time
 
-Developed on an M5 Ultra and checked on an M4 Max and a 16 GB M4 Mac mini. M1 to M3 take the same code path as the M4 but have not been run end to end.
+Developed on an M5 Ultra and tested end to end on an M4 Max, a 16 GB M4 Mac mini, and a 32 GB M1 Pro (with dedicated M1/M2 kernel paths).
 
 ## Models
 
@@ -81,6 +81,7 @@ One reply is generated at a time; other requests wait their turn.
 | `--no-mtp` | no speculative decoding |
 | `--no-vision` | do not load the vision tower: text only, and its 0.9 GB goes to context |
 | `--mmproj <file>` | the vision tower, when it is not beside the model or one directory up |
+| `--ple <file>` | optional override for a separate n-gram table (auto-resolved from `ngram/Qwen4-35B-A3B-ngram-*.gguf`) |
 | `--no-agent` | serve the API instead of the agent |
 | `--port N` | the API's port, 8080 by default |
 
@@ -92,7 +93,27 @@ On a 16 GB M4 with UD-IQ1_S, the agent gets 51K tokens of context (86K with `--n
 
 ## Performance
 
-Q8_0 on an M5 Ultra, measured with llmprobe (median of three runs):
+Measured with `llmprobe@0.6.18` (`--ctx 8192 --runs 2 --rungs 0.5k,4k` for `UD-IQ1_S` / `GSQ-RCO-IQ2_S`, median of 3 runs for `Q8_0`):
+
+### Qwen4-35B-A3B `UD-IQ1_S` vs `llama.cpp`
+
+| Mac | Engine | Decode | Predictable | ~517 Prefill | ~4.3K Prefill | Short TTFT |
+|---|---|---:|---:|---:|---:|---:|
+| **M5 Ultra** (80c, 256 GB) | **mote (MTP)** | **276.4 tok/s** (2.45×) | **308.4 tok/s** | **6,463 tok/s** | **11,032 tok/s** (3.74×) | **37 ms** |
+| | mote (`--no-mtp`) | 217.7 tok/s (1.93×) | — | 6,463 tok/s | 11,032 tok/s | 36.5 ms |
+| | llama.cpp | 112.9 tok/s | — | 2,559 tok/s | 2,947 tok/s | 105.5 ms |
+| **M1 Pro** (16c, 32 GB) | **mote (MTP)** | **46.9 tok/s** (1.40×) | **49.9 tok/s** | **339 tok/s** | **444 tok/s** (1.41×) | 456 ms |
+| | mote (`--no-mtp`) | 41.0 tok/s (1.23×) | 40.6 tok/s | 342 tok/s | 450 tok/s (1.43×) | 450 ms |
+| | llama.cpp | 33.4 tok/s | — | 326 tok/s | 315 tok/s | 396 ms |
+| **M4 Mac mini** (10c, 16 GB) | **mote (MTP)** | **45.4 tok/s** (1.31×) | **51.9 tok/s** | **340 tok/s** | **392 tok/s** (1.29×) | 375 ms |
+| | mote (`--no-mtp`) | 39.4 tok/s (1.14×) | 39.5 tok/s | 341 tok/s | 393 tok/s (1.29×) | 370 ms |
+| | llama.cpp | 34.6 tok/s | — | 314 tok/s | 305 tok/s | 365 ms |
+
+### Other quants
+
+- **`GSQ-RCO-IQ2_S` (2.75 bpw, M1 Pro 32 GB):** **40.9 tok/s** decode with MTP (**43.9** predictable, **37.1** without MTP), **329–332 tok/s** prefill at ~517 tokens, and **436–440 tok/s** at ~4.3K tokens — still faster than `llama.cpp` running the smaller `UD-IQ1_S`.
+- **`UD-IQ2_XXS` (M4 Max):** **115 to 128 tok/s** decode (**92** without MTP) and about **1,800 tok/s** prefill.
+- **`Q8_0` (M5 Ultra):**
 
 | | |
 |---|---|
@@ -102,10 +123,6 @@ Q8_0 on an M5 Ultra, measured with llmprobe (median of three runs):
 | First token, the same 10.6K-token prompt again | 11 ms |
 | First token, 640×480 image | 0.15 s |
 | First token, 1536×1536 image | 0.79 s |
-
-UD-IQ2_XXS on an M4 Max decodes at 115 to 128 tok/s (92 without MTP) and prefills at about 1,800 tok/s.
-
-UD-IQ1_S on a 16 GB M4 Mac mini decodes at 43 tok/s (36 without MTP), prefills a 517-token prompt at about 300 tok/s and a 4.3K one at 390 to 400, with the first token of a short prompt in 0.38 s. llama.cpp on the same pack: 34.6 tok/s, 314 and 305 tok/s, 0.37 s.
 
 ## Tests
 
