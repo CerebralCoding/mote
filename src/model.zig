@@ -1068,11 +1068,13 @@ pub const Model = struct {
             const hp = md.hp;
             const s = &md.scratch;
             try b.linear(try b.w("ffn_gate_inp.weight"), s.x, s.route, .{});
-            const parts = wide / hp.experts;
+            // Issue the shared expert's gate/up right beside the router projection (both read s.x into disjoint
+            // scratch), so moe_route and ffn_down_shexp also overlap behind a single barrier.
+            try b.swiglu(try b.w("ffn_gate_shexp.weight"), try b.w("ffn_up_shexp.weight"), s.x, s.sh_gate, s.sh_hidden, false);
+            const parts: usize = if (hp.experts == 256 and hp.picks <= 8) 1 else wide / hp.experts;
             try b.kernel("moe_route", &.{ mac("N", hp.experts), mac("PICKS", hp.picks), mac("DIM", hp.dim), mac("PARTS", parts) }, .{ 0, 1, 1 }, .{ hp.experts * parts, 1, 1 }, &.{
                 fx(0, s.route), fx(1, s.pick), fx(2, s.x), try b.param(3, "ffn_gate_inp_shexp.weight"), fx(4, s.shared_gate),
             });
-            try b.swiglu(try b.w("ffn_gate_shexp.weight"), try b.w("ffn_up_shexp.weight"), s.x, s.sh_gate, s.sh_hidden, false);
             try b.linear(try b.w("ffn_down_shexp.weight"), s.sh_hidden, s.sh_out, .{});
             if (b.m > max_rows) {
                 // The pairs sorted by expert: a bank's weights are then decoded once per tile of an expert's rows.

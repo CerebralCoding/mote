@@ -47,7 +47,7 @@ kernel void hc(device float *h [[buffer(0)]],
         if (i >= VECS) break;
         float4 v = hs[i];
 #if MOE
-        float4 yi = shared_gate[m] * shared[m * VECS + i];
+        float4 yi = shared_gate[m] * shared[size_t(m) * VECS + i];
         for (uint e = 0; e < PICKS; e++) yi += ym[e * VECS + i];
         v += yi * inj;
         hs[i] = v;

@@ -49,27 +49,32 @@ inline void gg_scale_min_k4(uint j, const device uint8_t *q, thread float &sc, t
     }
 }
 
-// Q4_K and Q5_K share the layout, Q5_K adds a high-bit plane (qh, bit 2j+h of
+// Q4_K and Q5_K share the layout (144 / 176 B, 16-byte aligned), Q5_K adds a high-bit plane (qh, bit 2j+h of
 // qh[l]). Unit j: weight (h, l) = nibble h of qs[32j + l].
 template <typename O>
 inline void deq_q45_k(const device uint8_t *b, uint j, thread O &o, bool five) {
-    const float d = gg_half(b, 0);
-    const float mn = gg_half(b, 2);
-    const device uint8_t *qs = b + (five ? 48 : 16) + 32 * j;
-    float s0, m0, s1, m1;
-    gg_scale_min_k4(2 * j, b + 4, s0, m0);
-    gg_scale_min_k4(2 * j + 1, b + 4, s1, m1);
+    const half2 dm = *(const device half2 *)b;
+    const float d = float(dm.x), mn = float(dm.y);
+    const device ushort *sc = (const device ushort *)(b + 4);
+    const uint j1 = j & 1, jhi = j >> 1;
+    const uint sa = sc[j1], sb = sc[j1 + 2], se = sc[j1 + 4];
+    const float ds0 = d * float(jhi ? ((se & 15u) | ((sa >> 2) & 48u)) : (sa & 63u));
+    const float ds1 = d * float(jhi ? (((se >> 8) & 15u) | ((sa >> 10) & 48u)) : ((sa >> 8) & 63u));
+    const float mm0 = mn * float(jhi ? (((se >> 4) & 15u) | ((sb >> 2) & 48u)) : (sb & 63u));
+    const float mm1 = mn * float(jhi ? (((se >> 12) & 15u) | ((sb >> 10) & 48u)) : ((sb >> 8) & 63u));
+    const device uint *qp = (const device uint *)(b + (five ? 48 : 16) + 32 * j);
+    const device uint *hp = (const device uint *)(b + 16);
     for (uint c = 0; c < 8; c++) {
-        const uint4 q = GG_U4(qs + 4 * c);
+        const uint4 q = uint4(as_type<uchar4>(qp[c]));
         uint4 lo = q & 0xF;
         uint4 hi = q >> 4;
         if (five) {
-            const uint4 qh = GG_U4(b + 16 + 4 * c) >> (2 * j);
-            lo += (qh & 1) * 16;
-            hi += ((qh >> 1) & 1) * 16;
+            const uint4 qh = uint4(as_type<uchar4>(hp[c])) >> (2 * j);
+            lo |= (qh & 1) << 4;
+            hi |= ((qh >> 1) & 1) << 4;
         }
-        o.emit(c, d * s0 * float4(lo) - mn * m0);
-        o.emit(8 + c, d * s1 * float4(hi) - mn * m1);
+        o.emit(c, ds0 * float4(lo) - mm0);
+        o.emit(8 + c, ds1 * float4(hi) - mm1);
     }
 }
 
@@ -102,20 +107,22 @@ inline void deq_q6_k_split(const device uint8_t *h, const device uint8_t *qs, ui
 
 // Unit n, weight (k, l): low nibble from ql[64n + l + 32(k&1)] (high nibble for
 // k >= 2), top 2 bits from bits 2k of qh[32n + l], scale sc[8n + 2k + l/16].
+// Block is 210 bytes (2-byte aligned): load as ushorts instead of byte-wise packed_uchar4.
 template <typename O>
 inline void deq_q6_k(const device uint8_t *b, uint n, thread O &o) {
-    const float d = gg_half(b, 208);
-    const device uint8_t *ql = b + 64 * n;
-    const device uint8_t *qh = b + 128 + 32 * n;
-    const device uint8_t *sc = b + 192 + 8 * n;
+    const device ushort *bh = (const device ushort *)b;
+    const float d = float(as_type<half>(bh[104]));
+    const device ushort *ql = bh + 32 * n;
+    const device ushort *qh = bh + 64 + 16 * n;
+    const device int8_t *sc = (const device int8_t *)(b + 192 + 8 * n);
     // Two passes (k = 0,2 off ql[l], then k = 1,3 off ql[l + 32]) keep the live state small.
     for (uint p = 0; p < 2; p++) {
         for (uint g = 0; g < 2; g++) {
-            const float dlo = d * float(int8_t(sc[g + 2 * p]));
-            const float dhi = d * float(int8_t(sc[g + 2 * p + 4]));
+            const float dlo = d * float(sc[g + 2 * p]);
+            const float dhi = d * float(sc[g + 2 * p + 4]);
             for (uint c = 4 * g; c < 4 * g + 4; c++) {
-                const uint4 q = GG_U4(ql + 32 * p + 4 * c);
-                const uint4 h = GG_U4(qh + 4 * c) >> (2 * p);
+                const uint4 q = uint4(as_type<uchar4>(uint(ql[16 * p + 2 * c]) | (uint(ql[16 * p + 2 * c + 1]) << 16)));
+                const uint4 h = uint4(as_type<uchar4>(uint(qh[2 * c]) | (uint(qh[2 * c + 1]) << 16))) >> (2 * p);
                 o.emit(8 * p + c, dlo * float4((q & 0xF) | ((h & 3) << 4)) - 32.0f * dlo);
                 o.emit(8 * p + 16 + c, dhi * float4((q >> 4) | (((h >> 4) & 3) << 4)) - 32.0f * dhi);
             }
@@ -159,16 +166,18 @@ inline void deq_q3_k_s(const device uint8_t *b, uint u, thread O &o) {
 // Slice u: unit u / 2, its low (even u) or high nibbles.
 template <typename O>
 inline void deq_q45_k_s(const device uint8_t *b, uint u, thread O &o, bool five) {
-    const uint j = u / 2, hi = u % 2;
-    const float d = gg_half(b, 0);
-    const float mn = gg_half(b, 2);
-    const device uint8_t *qs = b + (five ? 48 : 16) + 32 * j;
+    const uint j = u >> 1, hi = u & 1;
+    const half2 dm = *(const device half2 *)b;
+    const float d = float(dm.x), mn = float(dm.y);
     float sc, m;
     gg_scale_min_k4(u, b + 4, sc, m);
+    const float ds = d * sc, mm = mn * m;
+    const device uint *qp = (const device uint *)(b + (five ? 48 : 16) + 32 * j);
+    const device uint *hp = (const device uint *)(b + 16);
     for (uint c = 0; c < 8; c++) {
-        uint4 v = (GG_U4(qs + 4 * c) >> (4 * hi)) & 0xF;
-        if (five) v += ((GG_U4(b + 16 + 4 * c) >> u) & 1) * 16;
-        o.emit(c, d * sc * float4(v) - mn * m);
+        uint4 v = (uint4(as_type<uchar4>(qp[c])) >> (4 * hi)) & 0xF;
+        if (five) v |= ((uint4(as_type<uchar4>(hp[c])) >> u) & 1) << 4;
+        o.emit(c, ds * float4(v) - mm);
     }
 }
 
@@ -180,15 +189,17 @@ inline void deq_q5_k_s(const device uint8_t *b, uint u, thread O &o) { deq_q45_k
 // Slice u: unit n = u / 4, pass p = u & 1, nibble u & 2 (weights 32p and 64 + 32p of the unit).
 template <typename O>
 inline void deq_q6_k_s(const device uint8_t *b, uint u, thread O &o) {
-    const uint n = u / 4, p = u & 1, nib = (u >> 1) & 1;
-    const float d = gg_half(b, 208);
-    const device uint8_t *ql = b + 64 * n + 32 * p;
-    const device uint8_t *qh = b + 128 + 32 * n;
+    const uint n = u >> 2, p = u & 1, nib = (u >> 1) & 1;
+    const device ushort *bh = (const device ushort *)b;
+    const float d = float(as_type<half>(bh[104]));
+    const device ushort *ql = bh + 32 * n + 16 * p;
+    const device ushort *qh = bh + 64 + 16 * n;
+    const device int8_t *sc = (const device int8_t *)(b + 192 + 8 * n + 2 * p + 4 * nib);
     for (uint g = 0; g < 2; g++) {
-        const float dl = d * float(int8_t(b[192 + 8 * n + g + 2 * p + 4 * nib]));
+        const float dl = d * float(sc[g]);
         for (uint c = 4 * g; c < 4 * g + 4; c++) {
-            const uint4 q = GG_U4(ql + 4 * c) >> (4 * nib);
-            const uint4 h = GG_U4(qh + 4 * c) >> (2 * p + 4 * nib);
+            const uint4 q = uint4(as_type<uchar4>(uint(ql[2 * c]) | (uint(ql[2 * c + 1]) << 16))) >> (4 * nib);
+            const uint4 h = uint4(as_type<uchar4>(uint(qh[2 * c]) | (uint(qh[2 * c + 1]) << 16))) >> (2 * p + 4 * nib);
             o.emit(c, dl * float4((q & 0xF) | ((h & 3) << 4)) - 32.0f * dl);
         }
     }
