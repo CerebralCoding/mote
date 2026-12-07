@@ -2,9 +2,9 @@ class Mote < Formula
   desc "Small Zig + Metal inference engine and coding agent for Qwen4-35B-A3B"
   homepage "https://github.com/ddalcu/mote"
   # Version and checksum are set by .github/workflows/release.yml on each release.
-  version "0.1.0"
+  version "0.1.1"
   url "https://github.com/ddalcu/mote/releases/download/v#{version}/mote-macos-arm64.tar.gz"
-  sha256 "65e3ba9483997988c3104ccffc22b42cfaa2f0926d12d35659accff48ac583a7"
+  sha256 "f696afffcc9f2efbf2b898e1cfcf45af15a9afc89069bfab510bc96446852616"
   license "MIT"
 
   depends_on arch: :arm64
