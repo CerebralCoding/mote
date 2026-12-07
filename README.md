@@ -2,6 +2,8 @@
 
 A small inference engine for one model, [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), on Apple Silicon. It opens as a coding agent in your terminal, or serves an OpenAI-compatible API.
 
+![Mote terminal coding agent](docs/mote-tui.jpg)
+
 Overnight, experiment, not for production use. Use [MLX-Serve](https://mlxserve.com) for real things.
 
 ```sh
@@ -16,7 +18,7 @@ Or from source: `./build.sh release && ./mote`.
 - Zig and Metal on system frameworks only: no MLX, no llama.cpp, no Python.
 - Reads every GGUF quant unsloth ships, IQ1 to BF16, straight from the file. Blocks are decoded inside the Metal kernels.
 - MTP speculative decoding, images, a prefix cache, tool calls and reasoning.
-- A ~1 MB standalone binary: under 7,000 lines of Zig (~6,850, plus ~3,600 of Metal and generated tables) — for reference, a full inference engine is usually over a million lines of code. A debug build takes a second.
+- A ~1 MB standalone binary: under 7,000 lines of Zig (~6,850, plus ~3,600 of Metal and generated tables) — for reference, a full inference engine is usually over a million lines of code — and it even includes a built-in terminal coding agent and Hugging Face downloader. A debug build takes a second.
 
 ## Requirements
 
