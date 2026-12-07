@@ -1,8 +1,10 @@
 //! The model to run when none is named: the best pack already on this Mac, else one of unsloth's or ISTA-DASLab's
-//! GSQ-RCO packs, downloaded.
+//! GSQ-RCO packs, downloaded. A pack named (`mote UD-IQ2_XXS`) is the one on this Mac, or downloaded; `mote models`
+//! lists them all.
 const std = @import("std");
 const gguf = @import("gguf.zig");
 const metal = @import("metal.zig");
+const model = @import("model.zig");
 const os = @import("os.zig");
 const c = std.c;
 
@@ -32,9 +34,9 @@ const gsq_rco = Source{
     .shared_ple = "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
 };
 
-/// What the GPU holds besides a pack's weights: the vision tower, and the agent's buffers at the default context
-/// (9 GB of them on an M5 Ultra).
-const reserve: u64 = @max(unsloth.tower_bytes, gsq_rco.tower_bytes) + (@as(u64, 9) << 30);
+/// What the GPU holds besides a pack's weights: the vision tower, and a conversation and a prefill chunk at the
+/// least (the context is fitted to the memory left, model.zig `Fit`).
+const reserve: u64 = @max(unsloth.tower_bytes, gsq_rco.tower_bytes) + (@as(u64, 1) << 30);
 /// The last pack the downloader suggests: the ones after it are larger and no better.
 const best = "Q8_0";
 
@@ -48,6 +50,13 @@ const Pack = struct {
     fn weights(p: Pack) u64 {
         var sum: u64 = 0;
         for (p.shards[0 .. p.shards.len - 1]) |bytes| sum += bytes;
+        return sum;
+    }
+
+    /// Bytes to download: the shards and the vision tower.
+    fn total(p: Pack) u64 {
+        var sum: u64 = p.source.tower_bytes;
+        for (p.shards) |shard| sum += shard;
         return sum;
     }
 };
@@ -88,12 +97,37 @@ const places = [_][]const u8{ ".mote/models", ".mlx-serve/models", ".cache/huggi
 /// Directories under a place a pack may lie: Hugging Face's cache has a file four down.
 const depth = 4;
 
-/// The first shard of the pack to run: one on this Mac, or one downloaded now. A terminal is told which directory
-/// is being walked.
-pub fn pick(gpa: std.mem.Allocator) ![]const u8 {
+/// The first shard of the pack to run: pack `name`'s (one of `packs`, any case) if given, else the best on this
+/// Mac; either downloaded now if this Mac has none.
+pub fn pick(gpa: std.mem.Allocator, name: ?[]const u8) ![]const u8 {
+    const scan = try look(gpa);
+    const want = name orelse return scan.path orelse download(gpa, &scan);
+    const pack = for (&packs) |*p| {
+        if (std.ascii.eqlIgnoreCase(p.name, want)) break p;
+    } else {
+        os.out("No pack is named {s}: `mote models` lists them.\n", .{want});
+        std.process.exit(1);
+    };
+    if (scan.has(pack.*)) |path| return path;
+    os.out("{s} is not on this Mac: {d} GB to download.\n", .{ pack.name, (pack.total() + (1 << 29)) >> 30 });
+    if (!ask("Download it? [Y/n] ", "y")) std.process.exit(1);
+    return fetch(gpa, scan.home, pack.*);
+}
+
+/// `mote models`: every pack, which this Mac has and which it can hold, and on a terminal one to download.
+pub fn list(gpa: std.mem.Allocator) !void {
+    const scan = try look(gpa);
+    os.out("Packs of Qwen4-35B-A3B from huggingface.co/{s} and huggingface.co/{s};\nthis Mac's GPU can hold {d} GB.\n\n", .{ unsloth.repo, gsq_rco.repo, scan.budget >> 30 });
+    _ = show(&scan);
+    if (c.isatty(0) == 0) return;
+    if (choose(null)) |pack| _ = try fetch(gpa, scan.home, pack);
+}
+
+/// The packs under the places, a terminal told which directory is being walked.
+fn look(gpa: std.mem.Allocator) !Scan {
     const home = std.mem.span(c.getenv("HOME") orelse return error.NoHome);
-    const budget = (try metal.Device.init()).recommendedMaxWorkingSetSize();
-    var scan = Scan{ .gpa = gpa, .budget = budget };
+    const working_set: f64 = @floatFromInt((try metal.Device.init()).recommendedMaxWorkingSetSize());
+    var scan = Scan{ .gpa = gpa, .home = home, .budget = @intFromFloat(working_set * model.working_set_share) };
     const tty = c.isatty(1) != 0;
     errdefer if (tty) os.out("\r\x1b[K", .{});
     for (places) |place| {
@@ -102,7 +136,7 @@ pub fn pick(gpa: std.mem.Allocator) ![]const u8 {
         try scan.walk(dir, depth);
     }
     if (tty) os.out("\r\x1b[K", .{});
-    return scan.path orelse download(gpa, home, budget);
+    return scan;
 }
 
 /// On a terminal, the directory about to be walked, when it exists.
@@ -117,9 +151,22 @@ fn looking(dir: [:0]const u8) void {
 /// the smallest.
 const Scan = struct {
     gpa: std.mem.Allocator,
+    home: []const u8,
     budget: u64,
     path: ?[]const u8 = null,
     weights: u64 = 0,
+    /// Every pack found.
+    found: std.ArrayList([]const u8) = .empty,
+
+    /// Where pack `p` is on this Mac, if it is: a first shard of its name.
+    fn has(s: *const Scan, p: Pack) ?[]const u8 {
+        var buf: [64]u8 = undefined;
+        const mark = std.fmt.bufPrint(&buf, "-{s}-00001-of-", .{p.name}) catch return null;
+        for (s.found.items) |path| {
+            if (std.mem.indexOf(u8, std.fs.path.basename(path), mark) != null) return path;
+        }
+        return null;
+    }
 
     fn walk(s: *Scan, dir: [:0]const u8, deeper: usize) !void {
         const d = c.opendir(dir) orelse return;
@@ -146,6 +193,7 @@ const Scan = struct {
         defer file.deinit();
         if (file.firstUnsupportedTensor() != null) return;
         const table = file.tensors.get("per_layer_token_embd.weight") orelse return;
+        try s.found.append(s.gpa, path);
         var weights: u64 = 0;
         for (file.maps, 0..) |map, shard| {
             if (shard != table.shard) weights += map.len;
@@ -159,33 +207,60 @@ const Scan = struct {
     }
 };
 
-/// Lists unsloth's and ISTA-DASLab's GSQ-RCO packs against what the GPU can hold, and fetches the one chosen into
-/// ~/.mote/models (including vision mmproj, embedded MTP weights, and PLE n-gram table on disk).
-fn download(gpa: std.mem.Allocator, home: []const u8, budget: u64) ![]const u8 {
-    os.out("No Qwen4-35B-A3B pack on this Mac. Available packs from huggingface.co/{s}\nand huggingface.co/{s}; this Mac's GPU can hold {d} GB.\n\n", .{ unsloth.repo, gsq_rco.repo, budget >> 30 });
-    var suggested: ?usize = null;
-    for (packs, 1..) |pack, number| {
-        var bytes: u64 = pack.source.tower_bytes;
-        for (pack.shards) |shard| bytes += shard;
-        const w = pack.weights();
-        const fits = w + reserve <= budget;
-        if (fits and (suggested == null or (w > packs[suggested.? - 1].weights() and !std.mem.eql(u8, packs[suggested.? - 1].name, best)))) suggested = number;
-        os.out("  {d:>2}  {s:<16} {d:>3} GB disk ({d:>2} GB GPU)   {s}\n", .{ number, pack.name, (bytes + (1 << 29)) >> 30, (w + (1 << 29)) >> 30, if (fits) "fits" else "does not fit" });
-    }
+/// Lists unsloth's and ISTA-DASLab's GSQ-RCO packs against what the GPU can hold, and fetches the one chosen.
+fn download(gpa: std.mem.Allocator, scan: *const Scan) ![]const u8 {
+    os.out("No Qwen4-35B-A3B pack on this Mac. Available packs from huggingface.co/{s}\nand huggingface.co/{s}; this Mac's GPU can hold {d} GB.\n\n", .{ unsloth.repo, gsq_rco.repo, scan.budget >> 30 });
+    const suggested = show(scan);
     if (c.isatty(0) == 0) {
         os.out("\nName a model, or run mote in a terminal to download one.\n", .{});
         std.process.exit(1);
     }
-    const pack = while (true) {
-        if (suggested) |number| os.out("\nDownload which? [{d}, {s}] ", .{ number, packs[number - 1].name }) else os.out("\nDownload which? ", .{});
+    return fetch(gpa, scan.home, choose(suggested) orelse std.process.exit(1));
+}
+
+/// Prints the packs, numbered, against what the GPU can hold and what this Mac has: the number of the one to
+/// suggest, the largest that fits up to `best`.
+fn show(scan: *const Scan) ?usize {
+    var suggested: ?usize = null;
+    for (packs, 1..) |pack, number| {
+        const w = pack.weights();
+        const fits = w + reserve <= scan.budget;
+        if (fits and (suggested == null or (w > packs[suggested.? - 1].weights() and !std.mem.eql(u8, packs[suggested.? - 1].name, best)))) suggested = number;
+        os.out("  {d:>2}  {s:<16} {d:>3} GB disk ({d:>2} GB GPU)   {s:<13}{s}\n", .{
+            number, pack.name, (pack.total() + (1 << 29)) >> 30, (w + (1 << 29)) >> 30, if (fits) "fits" else "does not fit", if (scan.has(pack) != null) "on this Mac" else "",
+        });
+    }
+    return suggested;
+}
+
+/// The pack whose number is typed, `suggested` on Enter alone; null at the input's end, or on Enter alone with
+/// none suggested.
+fn choose(suggested: ?usize) ?Pack {
+    while (true) {
+        if (suggested) |number| os.out("\nDownload which? [{d}, {s}] ", .{ number, packs[number - 1].name }) else os.out("\nDownload which? (Enter: none) ", .{});
         var line: [16]u8 = undefined;
         const n = c.read(0, &line, line.len);
-        if (n <= 0) std.process.exit(1);
+        if (n <= 0) return null;
         const answer = std.mem.trim(u8, line[0..@intCast(n)], " \t\r\n");
-        const number = if (answer.len == 0) suggested orelse continue else std.fmt.parseInt(usize, answer, 10) catch continue;
-        if (number >= 1 and number <= packs.len) break packs[number - 1];
-    };
+        const number = if (answer.len == 0) suggested orelse return null else std.fmt.parseInt(usize, answer, 10) catch continue;
+        if (number >= 1 and number <= packs.len) return packs[number - 1];
+    }
+}
 
+/// Yes, from a terminal: Enter alone is `default`'s answer. No without a terminal.
+fn ask(question: []const u8, default: []const u8) bool {
+    if (c.isatty(0) == 0) return false;
+    os.out("{s}", .{question});
+    var line: [16]u8 = undefined;
+    const n = c.read(0, &line, line.len);
+    if (n <= 0) return false;
+    const answer = std.mem.trim(u8, line[0..@intCast(n)], " \t\r\n");
+    return std.ascii.startsWithIgnoreCase(if (answer.len == 0) default else answer, "y");
+}
+
+/// Fetches `pack` into ~/.mote/models: its vision tower, its shards and its n-gram table, a part file going on
+/// where it stopped. The first shard's path.
+fn fetch(gpa: std.mem.Allocator, home: []const u8, pack: Pack) ![]const u8 {
     const src = pack.source;
     const dir = try std.fmt.allocPrintSentinel(gpa, "{s}/.mote/models/{s}", .{ home, src.repo }, 0);
     // The tower first, the PLE n-gram table last: the pack is found on the next start once its last shard is here.

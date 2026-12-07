@@ -32,12 +32,14 @@ Run `mote` with no arguments and it looks for a Qwen4-35B-A3B pack in:
 - `~/.mote/models`, `~/.mlx-serve/models`
 - the Hugging Face cache and LM Studio's folders
 
-It takes the largest pack that fits in memory. If there is none, it lists unsloth's 23 packs, marks which fit this Mac, and downloads the one you pick into `~/.mote/models` together with the vision tower. A download that stops picks up where it left off on the next run.
+It takes the largest pack that fits in memory. If there is none, it lists unsloth's 23 packs and ISTA-DASLab's 4 GSQ-RCO ones, marks which fit this Mac, and downloads the one you pick into `~/.mote/models` together with the vision tower. A download that stops picks up where it left off on the next run.
 
-To use a particular pack, name its first file:
+To try another pack, name it, or its first file:
 
 ```sh
-./mote ~/models/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf
+mote models                  # every pack: which this Mac has, which fit; pick one to download
+mote UD-IQ2_XXS              # that pack, downloaded first if this Mac does not have it
+mote ~/models/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf
 ```
 
 ## Agent
@@ -73,7 +75,7 @@ One reply is generated at a time; other requests wait their turn.
 
 | Option | |
 |---|---|
-| `--ctx N` | context in tokens, 131072 by default |
+| `--ctx N` | context in tokens; by default as many as the memory holds, 131072 at most |
 | `--no-mtp` | no speculative decoding |
 | `--no-vision` | do not load the vision tower: text only, and its 0.9 GB goes to context |
 | `--mmproj <file>` | the vision tower, when it is not beside the model or one directory up |
@@ -82,9 +84,9 @@ One reply is generated at a time; other requests wait their turn.
 
 ## Memory
 
-The GPU holds the pack's first shard. The second shard, the n-gram table, is read from disk as it is needed. On top of the weights the agent takes about 9 GB at the default context and the server about 19 GB, since it keeps four conversations. A smaller `--ctx` lowers both. On a Mac with less memory the prompt is prefilled in shorter chunks (down to 512 tokens, 8192 where memory allows), which trades some prefill speed for memory.
+The GPU holds the pack's first shard. The second shard, the n-gram table, is read from disk as it is needed. A conversation takes about 26 KB of GPU memory a token of context: 3.4 GB at 131072. Without `--ctx`, mote fits the context to what is left of 80% of the GPU's working set after the weights, the vision tower, a prefill chunk and the conversations it keeps (the agent one, the server four), 131072 tokens at most. On a Mac with less memory the prompt is prefilled in shorter chunks (down to 512 tokens, 8192 where memory allows), which trades some prefill speed for memory.
 
-A 16 GB Mac runs UD-IQ1_S with `--no-vision` and a smaller context: `--ctx 14336` with MTP, `--ctx 16384` without. Filled contexts of 15,360 tokens with MTP and 18,432 without were the largest that held on a 16 GB M4 with nothing else running; past that macOS kills the process.
+On a 16 GB M4 with UD-IQ1_S, the agent gets 51K tokens of context (86K with `--no-vision`; filled to 75K, it still decodes at 36 tok/s), and the server, with its four conversations, 5K each (13K with `--no-vision`).
 
 ## Performance
 

@@ -34,6 +34,14 @@ pub fn msSince(t0: u64) f64 {
     return @as(f64, @floatFromInt(nowNs() - t0)) / std.time.ns_per_ms;
 }
 
+/// Bytes of the file at `path`, 0 if there is none.
+pub fn fileSize(path: []const u8) usize {
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&pbuf, "{s}", .{path}, 0) catch return 0;
+    var st: std.c.Stat = undefined;
+    return if (std.c.stat(z, &st) == 0) @intCast(st.size) else 0;
+}
+
 /// The whole file at `path`, caller frees.
 pub fn readFile(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;

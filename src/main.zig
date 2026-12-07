@@ -19,16 +19,16 @@ const models = @import("models.zig");
 const tui = @import("tui.zig");
 const out = os.out;
 
-/// Tokens a conversation may hold unless `--ctx` says otherwise.
-const default_ctx = 131072;
-
 const usage =
-    \\usage: mote [model.gguf] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-agent [--port N]]
+    \\usage: mote [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-agent [--port N]]
     \\         a coding agent in this terminal, on Qwen4-35B-A3B: it reads, writes and edits files and runs commands
     \\         --no-agent: the OpenAI chat completions API instead, on port 8080 unless --port says otherwise
     \\         without a model: the best pack found on this Mac, or one of unsloth's or ISTA-DASLab's GSQ-RCO, downloaded
+    \\         a pack by name (UD-IQ2_XXS, GSQ-RCO-IQ3_S, ...): the one on this Mac, or downloaded
+    \\         --ctx: as many tokens as the memory holds unless given, 131072 at most
     \\         images need the model's vision tower: --mmproj, or an mmproj*.gguf beside the model or a directory up
     \\         --ple: optional override for a separate n-gram table (auto-resolved from ngram/Qwen4-35B-A3B-ngram-*.gguf)
+    \\       mote models                     the packs: which this Mac has, which it can hold; download one
     \\       mote dump <model.gguf>          list metadata and tensors
     \\       mote selftest <model.gguf> <oracle.json>   tokenizer and chat rendering against the reference ids
     \\       mote weights <model.gguf>       serve dequantized rows on stdin/stdout (tests/vision.py)
@@ -47,6 +47,7 @@ pub fn main(init: std.process.Init) !void {
 
     const cmd = if (args.items.len > 0) args.items[0] else "";
     if (std.mem.eql(u8, cmd, "-h") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "help")) return out("{s}", .{usage});
+    if (std.mem.eql(u8, cmd, "models") and args.items.len == 1) return models.list(gpa);
     if (std.mem.eql(u8, cmd, "dump") and args.items.len == 2) return dump(gpa, args.items[1]);
     if (std.mem.eql(u8, cmd, "selftest") and args.items.len == 3) return selftest(gpa, args.items[1], args.items[2]);
     if (std.mem.eql(u8, cmd, "weights") and args.items.len == 2) return weights(gpa, args.items[1]);
@@ -59,7 +60,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var path: ?[]const u8 = null;
-    var ctx: usize = default_ctx;
+    var ctx: ?usize = null;
     var mtp = true;
     var vision_on = true;
     var port: u16 = 8080;
@@ -96,8 +97,10 @@ pub fn main(init: std.process.Init) !void {
 
 /// The model at `named`, or the one models.zig picks, as the agent's or behind the API on `port`. `mmproj`: its
 /// vision tower, else one found near it serves. `ple`: optional n-gram table GGUF override.
-fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: usize, mtp: bool, vision_on: bool, mmproj: ?[]const u8, ple: ?[]const u8) !void {
-    const path = named orelse try models.pick(gpa);
+/// `ctx` null: as long a context as the memory holds.
+fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: ?usize, mtp: bool, vision_on: bool, mmproj: ?[]const u8, ple: ?[]const u8) !void {
+    // A name that is not a .gguf file names a pack.
+    const path = if (named != null and std.mem.endsWith(u8, named.?, ".gguf")) named.? else try models.pick(gpa, named);
     // The pack's name: its first file's, less the shard count and the extension.
     var pack = std.fs.path.stem(path);
     if (std.mem.indexOf(u8, pack, "-00001-of-")) |at| pack = pack[0..at];
@@ -108,7 +111,13 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: usize, mtp
     loading.start(pack);
     errdefer loading.stop();
     const t0 = os.nowNs();
-    const md = try model.Model.load(gpa, path, ctx, mtp, ple);
+    // The tower and the conversations kept (the agent's one, or one a slot of the API's) take memory the context
+    // and the chunk are fitted around.
+    const tower_file = if (vision_on) mmproj orelse try findTower(gpa, path) else null;
+    const md = try model.Model.load(gpa, path, ctx, mtp, ple, .{
+        .conversations = if (port == null) 1 else @typeInfo(@FieldType(state.Cache, "slots")).array.len,
+        .extra = if (tower_file) |file| os.fileSize(file) else 0,
+    });
     try md.warm();
     const f = &md.file;
     const tok = try tokenizer.Tokenizer.init(gpa, f);
@@ -124,7 +133,7 @@ fn serve(gpa: std.mem.Allocator, named: ?[]const u8, port: ?u16, ctx: usize, mtp
     };
     // The agent's one conversation takes one slot; the API's clients may hold several.
     try server.cache.warm(if (port == null) 1 else server.cache.slots.len);
-    if (if (vision_on) mmproj orelse try findTower(gpa, path) else null) |file| {
+    if (tower_file) |file| {
         if (vision.Tower.load(gpa, md.dev, &md.ker, file, md.hp.dim)) |t| {
             server.tower = t;
             md.image_pad = try tok.special("<|image_pad|>");
@@ -302,7 +311,7 @@ fn logits(gpa: std.mem.Allocator, path: []const u8, ids_path: []const u8, rows: 
     var words = std.mem.tokenizeAny(u8, try os.readFile(gpa, ids_path), " ,\n\t");
     while (words.next()) |w| try ids.append(gpa, try std.fmt.parseInt(u32, w, 10));
     var t0 = os.nowNs();
-    const md = try model.Model.load(gpa, path, ids.items.len, drafts, null);
+    const md = try model.Model.load(gpa, path, ids.items.len, drafts, null, .{});
     var st = try model.State.init(md);
     std.debug.print("load {d:.0} ms\n", .{os.msSince(t0)});
     const chunks = rows > model.max_rows;

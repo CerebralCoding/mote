@@ -29,7 +29,16 @@ const chunk_step = 256;
 /// Bytes of scratch a chunk row takes, measured (538 KB), and the share of the GPU's working set the load aims to
 /// stay under: past it the machine swaps.
 const scratch_row_bytes = 560 << 10;
-const working_set_share = 0.8;
+pub const working_set_share = 0.8;
+/// The context when none is asked for, at most: less where the memory left holds less (`Fit`).
+pub const default_ctx = 131072;
+/// Chunk rows a context chosen for the memory leaves room for, and the shortest such context.
+const fit_chunk_rows = 1024;
+const min_ctx = 4096;
+
+/// What else holds GPU memory once a model has loaded: the conversations its caller keeps (a `State` each) and the
+/// caller's own buffers (the vision tower's). The context, when none is asked for, and the chunk are fitted to it.
+pub const Fit = struct { conversations: usize = 1, extra: usize = 0 };
 /// Copies of the recurrent state a conversation holds (kernels/model.h `cur`): a forward of up to this many rows
 /// can be cut back to any of them, which is how drafted tokens are checked.
 pub const slots = 4;
@@ -515,7 +524,8 @@ pub const Model = struct {
 
     /// `ctx`: the longest conversation to make room for, in tokens. `mtp`: use the MTP head if the pack has one.
     /// `ple`: optional n-gram table GGUF overriding shard 2 (otherwise auto-resolved).
-    pub fn load(gpa: std.mem.Allocator, path: []const u8, ctx: usize, mtp: bool, ple: ?[]const u8) !*Model {
+    /// `ctx`: tokens a conversation may hold, null for as many as `fit` leaves room for (`default_ctx` at most).
+    pub fn load(gpa: std.mem.Allocator, path: []const u8, ctx: ?usize, mtp: bool, ple: ?[]const u8, fit: Fit) !*Model {
         const md = try gpa.create(Model);
         var file = try gguf.File.openWithPle(gpa, path, ple);
         const arch = file.getString("general.architecture") orelse "";
@@ -535,7 +545,7 @@ pub const Model = struct {
             .gpa = gpa,
             .file = file,
             .hp = hp,
-            .ctx = (ctx + hp.compress - 1) / hp.compress * hp.compress,
+            .ctx = ((ctx orelse default_ctx) + hp.compress - 1) / hp.compress * hp.compress,
             .dev = dev,
             .ker = try kernels.Kernels.init(gpa, dev),
             .windows = &.{},
@@ -555,7 +565,8 @@ pub const Model = struct {
         }
         try md.wrapShards();
         try md.loadParams();
-        md.fitChunkRows();
+        if (ctx == null) md.fitCtx(fit);
+        md.fitChunkRows(fit);
         try md.allocScratch();
         (try std.Thread.spawn(.{}, warmTable, .{md})).detach();
         return md;
@@ -621,11 +632,26 @@ pub const Model = struct {
         return t.n_dims == 1 or std.mem.endsWith(u8, name, "conv1d.weight");
     }
 
-    /// Sets `chunk_rows` to what is left of the working set after what is allocated and one conversation's state.
-    fn fitChunkRows(md: *Model) void {
+    /// The share of the GPU's working set the load aims to stay under, less what is allocated and `fit.extra`.
+    fn free(md: *const Model, fit: Fit) usize {
         const budget: usize = @intFromFloat(@as(f64, @floatFromInt(md.dev.recommendedMaxWorkingSetSize())) * working_set_share);
-        const taken = md.dev.currentAllocatedSize() + State.bytes(md);
-        const rows = (budget -| taken) / scratch_row_bytes;
+        return budget -| md.dev.currentAllocatedSize() -| fit.extra;
+    }
+
+    /// Sets `ctx` to the longest that `fit.conversations` states of hold beside a chunk of `fit_chunk_rows`, in
+    /// steps of 1024 tokens from `min_ctx` to `default_ctx`.
+    fn fitCtx(md: *Model, fit: Fit) void {
+        md.ctx = 0;
+        const fixed = State.bytes(md);
+        md.ctx = 1024;
+        const per_k = State.bytes(md) - fixed;
+        const each = (md.free(fit) -| fit_chunk_rows * scratch_row_bytes) / fit.conversations;
+        md.ctx = std.math.clamp((each -| fixed) / per_k * 1024, min_ctx, default_ctx);
+    }
+
+    /// Sets `chunk_rows` to what is left of the working set after the conversations' states.
+    fn fitChunkRows(md: *Model, fit: Fit) void {
+        const rows = (md.free(fit) -| fit.conversations * State.bytes(md)) / scratch_row_bytes;
         md.chunk_rows = std.math.clamp(rows / chunk_step * chunk_step, min_chunk_rows, max_chunk_rows);
     }
 
