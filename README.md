@@ -55,7 +55,9 @@ mote ~/models/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf
 | Ctrl-C | stop a reply or a running command; clear the box |
 | Ctrl-D | quit |
 
-The border of the input box shows the pack, the tokens used of the context, and the speed of the last reply. With stdin piped in, each line is a message and there is no box.
+The border of the input box shows the pack, the tokens used of the context, the prefill rate and the reply's tokens a second, live while it comes. With stdin piped in, each line is a message and there is no box.
+
+`/compact` replaces the conversation with the model's summary of it. A conversation past three quarters of the context is summarized on its own before the next reply, so a long session keeps going.
 
 ## Server
 

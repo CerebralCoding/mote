@@ -114,6 +114,12 @@ pub const Loading = struct {
     }
 };
 
+/// `what` in the box's border from now on, drawn at once: while a reply comes, the border shows how it goes.
+pub fn status(what: []const u8) void {
+    label = what;
+    if (on) draw("", null);
+}
+
 /// The box follows a window that changed, wherever the cursor is: asked while output flows and between keys.
 pub fn fit() void {
     if (!on or !resized.swap(false, .monotonic)) return;
@@ -268,11 +274,11 @@ fn key(ms: c_int) ?u8 {
     return typed[taken - 1];
 }
 
-/// The next message, typed in the box with `status` in its border: null when whoever types is done (Ctrl-D, or
+/// The next message, typed in the box with `what` in its border: null when whoever types is done (Ctrl-D, or
 /// Ctrl-C in an empty box). Enter sends it, and it joins the talk above; Ctrl-J or Alt-Enter breaks its line, as
 /// the line breaks of pasted text do.
-pub fn read(status: []const u8) ?[]const u8 {
-    label = status;
+pub fn read(what: []const u8) ?[]const u8 {
+    label = what;
     text.clearRetainingCapacity();
     var cursor: usize = 0;
     var pasting = false;

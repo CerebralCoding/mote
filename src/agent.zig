@@ -19,6 +19,13 @@ const number = api.number;
 const max_lines = 2000;
 const max_bytes = 50 << 10;
 
+/// A conversation over this share of the context is summarized before the next reply (`/compact` does it at once).
+const compact_at = 0.75;
+const summarize =
+    \\Summarize this conversation so that the work can go on from the summary alone: what the user asked for, what has been done (files read, changed or created, commands run and what came of them), decisions and findings, where things stand, and what is left to do. Keep exact file paths, names and anything else needed to continue. Write only the summary.
+;
+const summarized = "The conversation so far, summarized (earlier messages were dropped to make room):\n\n";
+
 const system =
     \\You are a coding assistant running inside Mote, a coding agent harness. Help users inspect files, run commands, and modify code.
     \\
@@ -81,6 +88,7 @@ pub fn run(gpa: std.mem.Allocator, server: *api.Server, pack: []const u8) !void 
     var agent = Agent{
         .gpa = gpa,
         .server = server,
+        .pack = pack,
         .tools = (try std.json.parseFromSliceLeaky(Value, gpa, tools_json, .{})).array.items,
         .dim = if (tty) "\x1b[2m" else "",
         .bold = if (tty) "\x1b[1m" else "",
@@ -89,24 +97,27 @@ pub fn run(gpa: std.mem.Allocator, server: *api.Server, pack: []const u8) !void 
     try agent.messages.appendSlice(gpa, "[{\"role\":\"system\",\"content\":");
     try http.jsonString(gpa, &agent.messages, try std.fmt.allocPrint(gpa, system, .{cwd}));
     try agent.messages.append(gpa, '}');
+    agent.head = agent.messages.items.len;
     _ = signal(@intFromEnum(c.SIG.INT), onInterrupt);
-    os.out("{s} in {s}\n{s}Ctrl-C stops a reply, Ctrl-D quits.\n", .{ pack, cwd, if (tui.on) "Ctrl-J breaks a line, " else "" });
-    var status: [160]u8 = undefined;
-    var label = pack;
+    os.out("{s} in {s}, {d}k token context\n{s}Ctrl-C stops a reply, Ctrl-D quits, /compact summarizes the conversation.\n", .{
+        pack, cwd, server.md.ctx / 1000, if (tui.on) "Ctrl-J breaks a line, " else "",
+    });
     while (true) {
         if (!tui.on) os.writeAll(1, "\n> ");
-        const text = std.mem.trim(u8, (if (tui.on) tui.read(label) else try agent.line()) orelse break, " \t\r\n");
+        const text = std.mem.trim(u8, (if (tui.on) tui.read(agent.label()) else try agent.line()) orelse break, " \t\r\n");
         if (text.len == 0) continue;
-        try agent.messages.appendSlice(gpa, ",{\"role\":\"user\",\"content\":");
-        try http.jsonString(gpa, &agent.messages, text);
-        try agent.messages.append(gpa, '}');
         interrupted.store(false, .monotonic);
         busy.store(true, .monotonic);
-        while (try agent.reply()) {}
+        if (std.mem.eql(u8, text, "/compact")) {
+            try agent.compact();
+        } else {
+            try agent.messages.appendSlice(gpa, ",{\"role\":\"user\",\"content\":");
+            try http.jsonString(gpa, &agent.messages, text);
+            try agent.messages.append(gpa, '}');
+            agent.turns += 1;
+            while (try agent.reply()) {}
+        }
         busy.store(false, .monotonic);
-        label = std.fmt.bufPrint(&status, "{s} · {d:.1}k of {d}k tokens · {d:.0} tok/s", .{
-            pack, @as(f64, @floatFromInt(agent.tokens)) / 1000, server.md.ctx / 1000, agent.speed,
-        }) catch pack;
     }
     if (!tui.on) os.writeAll(1, "\n");
 }
@@ -114,15 +125,25 @@ pub fn run(gpa: std.mem.Allocator, server: *api.Server, pack: []const u8) !void 
 const Agent = struct {
     gpa: std.mem.Allocator,
     server: *api.Server,
+    pack: []const u8,
     tools: []const Value,
-    /// The conversation: a JSON array's text, less its closing bracket.
+    /// The conversation: a JSON array's text, less its closing bracket. Its first `head` bytes are the system
+    /// prompt's, and `turns` messages follow it.
     messages: std.ArrayList(u8) = .empty,
+    head: usize = 0,
+    turns: usize = 0,
     input: std.ArrayList(u8) = .empty,
     /// Tool calls so far: the next one's id.
     calls: usize = 0,
-    /// The conversation's tokens after the last reply, and the rate that reply came at.
+    /// The conversation's tokens, the rate the last prompt of some length ran at and the rate the last reply came
+    /// at: the box's border.
     tokens: usize = 0,
+    /// The conversation's tokens after the last compaction: it is compacted again once it has grown by a quarter
+    /// of the context since, not sooner.
+    floor: usize = 0,
+    prefill: f64 = 0,
     speed: f64 = 0,
+    status: [192]u8 = undefined,
     /// Escape sequences on a terminal, nothing elsewhere.
     dim: []const u8,
     bold: []const u8,
@@ -139,40 +160,120 @@ const Agent = struct {
         return if (self.input.items.len > 0) self.input.items else null;
     }
 
-    /// One reply of the model, printed as it comes, and its tool calls run: true when it made some, their results
-    /// the next reply's to read.
-    fn reply(self: *Agent) !bool {
-        var arena = std.heap.ArenaAllocator.init(self.gpa);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const server = self.server;
-        const doc = try std.mem.concat(a, u8, &.{ self.messages.items, "]" });
+    /// What the box's border says: the pack, the context taken of all of it, and how fast the last prompt ran and
+    /// the last reply came.
+    fn label(self: *Agent) []const u8 {
+        const k = @as(f64, @floatFromInt(self.tokens)) / 1000;
+        const ctx = self.server.md.ctx / 1000;
+        if (self.speed == 0) return std.fmt.bufPrint(&self.status, "{s} · {d:.1}k of {d}k tokens", .{ self.pack, k, ctx }) catch self.pack;
+        return std.fmt.bufPrint(&self.status, "{s} · {d:.1}k of {d}k tokens · prefill {d:.0} tok/s · {d:.1} tok/s", .{ self.pack, k, ctx, self.prefill, self.speed }) catch self.pack;
+    }
+
+    /// The token ids of the conversation, with `extra` (a message's JSON) after it, and every tool's result cut to
+    /// its first `cut` bytes if that is not 0.
+    fn render(self: *Agent, a: std.mem.Allocator, extra: []const u8, cut: usize) ![]const u32 {
+        const doc = try std.mem.concat(a, u8, &.{ self.messages.items, extra, "]" });
         const messages = (try std.json.parseFromSliceLeaky(Value, a, doc, .{})).array.items;
+        if (cut > 0) for (messages) |*m| {
+            const role = string(field(m.*, "role")) orelse "";
+            const text = string(field(m.*, "content")) orelse continue;
+            if (!std.mem.eql(u8, role, "tool") or text.len <= cut) continue;
+            try m.object.put(a, "content", .{ .string = try std.mem.concat(a, u8, &.{ text[0..cut], "\n[the rest of this result was read in full, and is left out here]" }) });
+        };
         var ids: std.ArrayList(u32) = .empty;
-        try (chat.Renderer{ .gpa = a, .tok = server.tok, .out = &ids }).render(messages, self.tools, .high);
-        if (ids.items.len >= server.md.ctx) {
-            os.out("the conversation is {d} tokens, the context {d} (--ctx): start again\n", .{ ids.items.len, server.md.ctx });
-            return false;
-        }
-        var turn = (try server.start(ids.items, .{
+        try (chat.Renderer{ .gpa = a, .tok = self.server.tok, .out = &ids }).render(messages, self.tools, .high);
+        return ids.items;
+    }
+
+    /// The model's reply to `ids`, printed as it comes, the border following it.
+    fn generate(self: *Agent, a: std.mem.Allocator, ids: []const u32) !chat.Parser {
+        const server = self.server;
+        self.tokens = ids.len;
+        tui.status(self.label());
+        var turn = (try server.start(ids, .{
             .temperature = server.temperature,
             .top_k = server.top_k,
             .top_p = server.top_p,
             .rng = .init(os.nowNs()),
         }, null)).?;
+        // A prompt mostly cached says nothing of the prefill rate.
+        if (turn.prompt - turn.cached >= 64) self.prefill = turn.prefill_rate;
         var parser = try chat.Parser.init(a, server.tok, self.tools, &.{}, true);
         var shown = [2]usize{ 0, 0 };
+        var drawn = os.nowNs();
         while (!interrupted.load(.monotonic)) {
             try parser.feed(try turn.next() orelse break);
             self.show(&parser, &shown);
+            if (os.msSince(drawn) > 500) {
+                self.tokens = turn.prompt + turn.made;
+                self.speed = turn.speed();
+                tui.status(self.label());
+                drawn = os.nowNs();
+            }
         }
         try parser.finish();
         self.show(&parser, &shown);
         if (shown[0] + shown[1] > 0) say(&.{ self.plain, "\n" });
         self.tokens = turn.prompt + turn.made;
         self.speed = turn.speed();
+        tui.status(self.label());
         // The box's border has the numbers; without it they go to stderr.
         if (!tui.on) turn.log();
+        return parser;
+    }
+
+    /// Replaces the conversation with the model's summary of it, one user message after the system prompt: what
+    /// the next reply goes on from. Ctrl-C, or a conversation too long to summarize, leaves it as it was.
+    fn compact(self: *Agent) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        if (self.turns == 0) return say(&.{ self.dim, "nothing to compact\n", self.plain });
+        var ask: std.ArrayList(u8) = .empty;
+        try ask.appendSlice(a, ",{\"role\":\"user\",\"content\":");
+        try http.jsonString(a, &ask, summarize);
+        try ask.append(a, '}');
+        // A conversation that does not leave room for the summary is summarized with its tools' results cut.
+        var ids = try self.render(a, ask.items, 0);
+        const before = ids.len;
+        if (ids.len + 512 >= self.server.md.ctx) ids = try self.render(a, ask.items, 2000);
+        if (ids.len + 512 >= self.server.md.ctx) {
+            os.out("the conversation is {d} tokens, too long to summarize in the context of {d} (--ctx): start again\n", .{ ids.len, self.server.md.ctx });
+            return;
+        }
+        say(&.{ self.dim, "compacting the conversation\n", self.plain });
+        const parser = try self.generate(a, ids);
+        const summary = std.mem.trim(u8, parser.content.items, " \n");
+        if (interrupted.load(.monotonic) or summary.len == 0) return say(&.{ self.dim, "not compacted: the conversation is as it was\n", self.plain });
+        self.messages.shrinkRetainingCapacity(self.head);
+        try self.messages.appendSlice(self.gpa, ",{\"role\":\"user\",\"content\":");
+        try http.jsonString(self.gpa, &self.messages, try std.mem.concat(a, u8, &.{ summarized, summary }));
+        try self.messages.append(self.gpa, '}');
+        self.turns = 1;
+        self.tokens = (try self.render(a, "", 0)).len;
+        self.floor = self.tokens;
+        tui.status(self.label());
+        os.out("{s}compacted: {d:.1}k tokens to {d:.1}k{s}\n", .{ self.dim, @as(f64, @floatFromInt(before)) / 1000, @as(f64, @floatFromInt(self.tokens)) / 1000, self.plain });
+    }
+
+    /// One reply of the model, printed as it comes, and its tool calls run: true when it made some, their results
+    /// the next reply's to read. A conversation past `compact_at` of the context is summarized first.
+    fn reply(self: *Agent) !bool {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const ctx = self.server.md.ctx;
+        var ids = try self.render(a, "", 0);
+        if (@as(f64, @floatFromInt(ids.len)) > compact_at * @as(f64, @floatFromInt(ctx)) and ids.len > self.floor + ctx / 4 and self.turns > 1) {
+            try self.compact();
+            if (interrupted.load(.monotonic)) return false;
+            ids = try self.render(a, "", 0);
+        }
+        if (ids.len >= ctx) {
+            os.out("the conversation is {d} tokens, the context {d} (--ctx): start again\n", .{ ids.len, ctx });
+            return false;
+        }
+        const parser = try self.generate(a, ids);
 
         const m = &self.messages;
         try m.appendSlice(self.gpa, ",{\"role\":\"assistant\",\"content\":");
@@ -189,6 +290,7 @@ const Agent = struct {
             try m.appendSlice(self.gpa, "}}");
         }
         try m.appendSlice(self.gpa, "]}");
+        self.turns += 1 + parser.calls.items.len;
 
         for (parser.calls.items, self.calls..) |call, id| {
             const args = std.json.parseFromSliceLeaky(Value, a, call.arguments, .{}) catch Value.null;
