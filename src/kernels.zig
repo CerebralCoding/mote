@@ -205,6 +205,18 @@ pub const Kernels = struct {
     /// A hyper-connection's read (kernels/hc_mix.metal): buffers 0 the up projection, 1 the low-rank rows, 2 the
     /// normed streams, 3 out [m, dim].
     pub fn hcMix(self: *Kernels, ty: GgmlType, low: usize, dim: usize, hc: usize, m: usize, xs: usize) !Launch {
+        const raw_unit = unitElems(ty);
+        const want_slices = wantsSlices(raw_unit, low);
+        // On GPUs with Dynamic Caching (M3+), packing wide-unit K-quants (e.g. Q4_K UNIT=64 -> 2 outputs/simdgroup)
+        // skips UNIT32 slicing and cuts loads in half; on M1/M2 keep UNIT32 to avoid register spilling on multi-row.
+        const use_wide = self.dev.dynamicCaching() and (low % raw_unit == 0) and (hc * (low / raw_unit) <= SIMD_WIDTH) and (SIMD_WIDTH % (hc * (low / raw_unit)) == 0);
+        const unit = if (!use_wide and want_slices) 32 else raw_unit;
+        const mv_units = low / unit;
+        const packed_lanes = hc * mv_units;
+        const use_packed = (low % unit == 0) and packed_lanes <= SIMD_WIDTH and (SIMD_WIDTH % packed_lanes == 0) and (mv_units > 0 and (mv_units & (mv_units - 1)) == 0) and (hc > 0 and (hc & (hc - 1)) == 0);
+        const per_sg: usize = if (use_packed) SIMD_WIDTH / packed_lanes else 1;
+        const stage = use_packed and m >= 3 and low % 4 == 0;
+        const hc_r: usize = if (stage) 2 else 1;
         var macros: std.ArrayList(Macro) = .empty;
         defer macros.deinit(self.gpa);
         try macros.appendSlice(self.gpa, &.{
@@ -212,10 +224,12 @@ pub const Kernels = struct {
             .{ .name = "N", .value = @intCast(hc * dim) }, .{ .name = "M", .value = @intCast(m) },
             .{ .name = "XS", .value = @intCast(xs) },    .{ .name = "COLS", .value = 0 },
             .{ .name = "HC", .value = @intCast(hc) },    .{ .name = "DIM", .value = @intCast(dim) },
+            .{ .name = "HC_STAGE", .value = @intFromBool(stage) }, .{ .name = "HC_R", .value = @intCast(hc_r) },
         });
-        if (wantsSlices(unitElems(ty), low)) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
+        if (!use_wide and want_slices) try macros.append(self.gpa, .{ .name = "UNIT32", .value = 1 });
         const p = try self.get("hc_mix", macros.items);
-        return .{ .pipeline = p, .groups = .{ 1, (dim + SIMDGROUPS - 1) / SIMDGROUPS, 1 }, .group = .{ SIMD_WIDTH, SIMDGROUPS, 1 } };
+        const per_tg = SIMDGROUPS * per_sg * hc_r;
+        return .{ .pipeline = p, .groups = .{ 1, (dim + per_tg - 1) / per_tg, 1 }, .group = .{ SIMD_WIDTH, SIMDGROUPS, 1 } };
     }
 
     /// out[rows, n] = act(a[rows, k] b[n, k]^T) on the matrix units, a and b halfs, out floats or, `half_out`, halfs
@@ -299,21 +313,32 @@ pub const Kernels = struct {
         return .{ .pipeline = p, .groups = .{ n / cols, 1, 1 }, .group = .{ 128, 1, 1 } };
     }
 
+    fn dequantThreads(ty: GgmlType, n: usize) usize {
+        return switch (ty) {
+            .q8_0 => n / 4,
+            .q4_k, .q5_k, .q6_k, .iq4_xs => n / 8,
+            else => n / (if (ty.isQuantized()) ty.unitElems() else 4),
+        };
+    }
+
     /// The `n` weights at w as halfs, for `gemm`: buffers w, out.
     pub fn dequantHalf(self: *Kernels, ty: GgmlType, n: usize) !Launch {
         const unit: usize = if (ty.isQuantized()) ty.unitElems() else 4;
         std.debug.assert(n % unit == 0);
-        const tg: usize = if (self.dev.matrixUnits()) 256 else 1024;
+        const threads = dequantThreads(ty, n);
+        const coal = ty == .q8_0 or ty == .q4_k or ty == .q5_k or ty == .q6_k or ty == .iq4_xs;
+        const tg: usize = if (coal or self.dev.matrixUnits() or !self.dev.dynamicCaching()) 256 else 1024;
         const p = try self.get("dequant", &.{ .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(n) }, .{ .name = "HALF", .value = 1 }, .{ .name = "STAGE", .value = 1 } });
-        return .{ .pipeline = p, .groups = .{ (n / unit + tg - 1) / tg, 1, 1 }, .group = .{ tg, 1, 1 } };
+        return .{ .pipeline = p, .groups = .{ (threads + tg - 1) / tg, 1, 1 }, .group = .{ tg, 1, 1 } };
     }
 
     /// The `n` weights at w as f32: buffers w, out.
     pub fn dequant(self: *Kernels, ty: GgmlType, n: usize) !Launch {
         const unit: usize = if (ty.isQuantized()) ty.unitElems() else 4;
         std.debug.assert(n % unit == 0);
+        const threads = dequantThreads(ty, n);
         const p = try self.get("dequant", &.{ .{ .name = "TY", .value = @backingInt(ty) }, .{ .name = "K", .value = @intCast(n) } });
-        return .{ .pipeline = p, .groups = .{ (n / unit + 63) / 64, 1, 1 }, .group = .{ 64, 1, 1 } };
+        return .{ .pipeline = p, .groups = .{ (threads + 63) / 64, 1, 1 }, .group = .{ 64, 1, 1 } };
     }
 
     /// The pipeline of function `file`'s stem in `file`.metal under `macros`, compiled on first use. Thread-safe.
