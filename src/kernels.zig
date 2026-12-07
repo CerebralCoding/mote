@@ -151,8 +151,9 @@ pub const Kernels = struct {
         const split_m = !dyn and o.picks == 0 and (if (coal_k) o.m > 4 else if (unit == 32) o.m > 2 else o.m > 1);
         // Activation rows one instance multiplies at once: every token's for a plain weight, one pick's for a bank.
         const rows: usize = if (o.picks > 0 or split_m) 1 else o.m;
-        // The column-major walk: 32-weight units, a row of at least 32 of them, few activation rows.
-        const cols = !coal_k and unit == 32 and rows <= 2 and o.k / 32 >= SIMD_WIDTH;
+        // The column-major walk: 32-weight units, few activation rows, loading activations into registers once for
+        // RPT >= 2 rows (1: >= 32 units/row, 2: 16 units/row with 2 rows in parallel per simdgroup, e.g. ffn_down_exps).
+        const cols_want: usize = if (!coal_k and unit == 32 and rows <= 2 and o.k / 32 >= SIMD_WIDTH) 1 else if (!coal_k and unit == 32 and rows == 1 and o.k / 32 == 16) 2 else 0;
         const nax = self.dev.matrixUnits();
         // On wide NAX GPUs, low-N high-K projections (hc_*_down_inject [8192, 260], ffn_gate_inp [2048, 256],
         // ssm_beta_alpha [2048, 64]) starve cores with 1 simdgroup/row: split K across KSG simdgroups in a threadgroup.
@@ -165,18 +166,19 @@ pub const Kernels = struct {
         // Weight rows per simdgroup: a thread keeps rows x per running sums, held to ~16 floats so they stay in
         // registers; small weights are latency bound, so fewer rows a simdgroup put more of them in flight. On M5
         // (80 cores), keeping RPT = 1 on striped matvecs maximizes simdgroups in flight and avoids register pressure.
-        var rpt: usize = if (ksg > 1) 1 else if (o.picks > 0) GATHER_RPT else if (coal_k) (if (rows == 1) 4 else 2) else if (cols) 2 else if (nax) 1 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
+        var rpt: usize = if (ksg > 1) 1 else if (o.picks > 0) (if (!dyn) 8 else GATHER_RPT) else if (coal_k) (if (rows == 1) 4 else 2) else if (cols_want == 1) 2 else if (nax) 1 else if (rows <= 2) 8 else if (rows <= 4) 4 else if (rows <= 5) 2 else 1;
         // Weight rows in all: a pair's are the two weights' by turns, so no less than two a simdgroup.
         const least: usize = if (o.pair) 2 else 1;
         while (ksg == 1 and o.picks == 0 and rpt > least and n / rpt < MIN_SIMDGROUPS) rpt /= 2;
         rpt = @max(rpt, least);
+        const cols: usize = if (ksg == 1 and (cols_want == 1 or rpt >= 2)) cols_want else 0;
         const sgs: usize = if (ksg > 1) ksg else if (o.picks > 0) (if (nax) GATHER_SIMDGROUPS else GATHER_SIMDGROUPS_SIMD) else if (coal_k) (if (rows <= 2) 4 else 2) else SIMDGROUPS;
         var macros: std.ArrayList(Macro) = .empty;
         defer macros.deinit(self.gpa);
         try macros.appendSlice(self.gpa, &.{
             .{ .name = "TY", .value = @backingInt(o.ty) },      .{ .name = "K", .value = @intCast(o.k) },
             .{ .name = "N", .value = @intCast(o.n) },           .{ .name = "M", .value = @intCast(o.m) },
-            .{ .name = "RPT", .value = @intCast(rpt) },         .{ .name = "COLS", .value = @intFromBool(cols and ksg == 1) },
+            .{ .name = "RPT", .value = @intCast(rpt) },         .{ .name = "COLS", .value = @intCast(cols) },
             .{ .name = "XS", .value = @intCast(if (o.xs == 0) o.k else o.xs) }, .{ .name = "ACT", .value = @intFromEnum(o.act) },
             .{ .name = "HC", .value = @intCast(o.hc) },         .{ .name = "LOW", .value = @intCast(o.low) },
             .{ .name = "PICKS", .value = @intCast(o.picks) },   .{ .name = "XDIV", .value = @intCast(if (o.own_rows) 1 else @max(o.picks, 1)) },

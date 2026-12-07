@@ -7,8 +7,13 @@ inline void deq_q8_0_split(const device uint8_t *h, const device uint8_t *qs, ui
 
 template <typename O>
 inline void deq_q8_0(const device uint8_t *b, uint, thread O &o) {
-    const float d = gg_half(b, 0);
-    for (uint i = 0; i < 8; i++) o.emit(i, d * float4(GG_I4(b + 2 + 4 * i)));
+    // Block is 34 bytes (2-byte aligned): branchless ushort loads halve load count without odd/even divergence.
+    const device ushort *h = (const device ushort *)b;
+    const float d = float(as_type<half>(h[0]));
+    for (uint i = 0; i < 8; i++) {
+        const uint w = uint(h[1 + 2 * i]) | (uint(h[2 + 2 * i]) << 16);
+        o.emit(i, d * float4(as_type<char4>(w)));
+    }
 }
 
 // A block of a word-aligned row of an even number of them (Mote's, for the tile kernels), the odd ones 2 bytes

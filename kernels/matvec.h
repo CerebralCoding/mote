@@ -41,7 +41,7 @@ for (uint u = simdgroup_index_in_threadgroup * threads_per_simdgroup + lid; u < 
     DEQ_AT(MV_WEIGHT(0), MV_ROW(0), u / UPB, u % UPB, o);
     for (uint m = 0; m < MV_ROWS; m++) sum[0][m] += o.acc[m].x + o.acc[m].y + o.acc[m].z + o.acc[m].w;
 }
-#elif COLS
+#elif COLS == 1
 for (uint u = lid; u < mv_units; u += threads_per_simdgroup) {
     float4 xr[MV_ROWS * (UNIT / 4)];
     for (uint m = 0; m < MV_ROWS; m++) {
@@ -53,6 +53,20 @@ for (uint u = lid; u < mv_units; u += threads_per_simdgroup) {
         GgDotRegs<MV_ROWS, UNIT / 4> o = {xr, {0}};
         DEQ_AT(MV_WEIGHT(r), MV_ROW(r), u / UPB, u % UPB, o);
         for (uint m = 0; m < MV_ROWS; m++) sum[r][m] += o.acc[m].x + o.acc[m].y + o.acc[m].z + o.acc[m].w;
+    }
+}
+#elif COLS == 2
+{
+    const uint half_sg = lid >> 4;
+    const uint u = lid & 15;
+    float4 xr[UNIT / 4];
+    const device float *xm = mv_x + u * UNIT;
+    for (uint i = 0; i < UNIT / 4; i++) xr[i] = *(const device float4 *)(xm + 4 * i);
+    for (uint r = half_sg; r < RPT; r += 2) {
+        if (MV_ROW(r) >= N) break;
+        GgDotRegs<1, UNIT / 4> o = {xr, {0}};
+        DEQ_AT(MV_WEIGHT(r), MV_ROW(r), u / UPB, u % UPB, o);
+        sum[r][0] = o.acc[0].x + o.acc[0].y + o.acc[0].z + o.acc[0].w;
     }
 }
 #else

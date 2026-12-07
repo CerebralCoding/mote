@@ -228,11 +228,6 @@ pub const Hparams = struct {
     fn reach(self: Hparams) usize {
         return (self.ple_taps - 1) * self.ngram;
     }
-
-    /// Keys one query can attend: the indexer's budget plus an unfinished block.
-    fn attendMax(self: Hparams) usize {
-        return self.budget + self.compress;
-    }
 };
 
 /// A conversation's state: everything a forward appends to or advances. The per-token histories are token-major,
@@ -321,9 +316,8 @@ const Step = struct {
     launch: kernels.Launch,
     binds: []const Bind,
     /// `sparse`: only once the context outgrows QSA's budget. `per_block`: so, and over the whole blocks so far
-    /// rather than `launch.groups[0]`. `per_key`: over the keys a row can attend so far, a simdgroup each.
-    /// `logits`: a chunk's readout, only in a forward that asks for its logits.
-    when: enum { always, sparse, per_block, per_key, logits } = .always,
+    /// rather than `launch.groups[0]`. `logits`: a chunk's readout, only in a forward that asks for its logits.
+    when: enum { always, sparse, per_block, logits } = .always,
     /// The grid axis that counts the forward's rows, `per` of them a threadgroup: fewer rows dispatch fewer groups.
     /// `mul` grid rows a row (an MoE's pairs), and `plus` groups beyond those.
     rows: ?struct { axis: u8, per: usize, mul: usize = 1, plus: usize = 0 } = null,
@@ -438,7 +432,6 @@ const Scratch = struct {
     k_raw: Buf,
     v_raw: Buf,
     q: Buf,
-    p: Buf,
     attn_out: Buf,
     iq: Buf,
     ik: Buf,
@@ -683,7 +676,6 @@ pub const Model = struct {
             .k_raw = try f(d, r * hp.kv * hp.hd),
             .v_raw = try f(d, r * hp.kv * hp.hd),
             .q = try f(d, r * hp.heads * hp.hd),
-            .p = try f(d, max_rows * hp.heads * hp.attendMax()),
             .attn_out = try f(d, r * hp.heads * hp.hd),
             .iq = try f(d, r * hp.idx_heads * hp.idx_dim),
             .ik = try f(d, r * hp.idx_dim),
@@ -1014,7 +1006,7 @@ pub const Model = struct {
             const idx = index * hp.idx_dim * 2;
             const macros = [_]Macro{
                 mac("HEADS", hp.heads), mac("KV", hp.kv),          mac("HD", hp.hd),          mac("ROPE", hp.rope),
-                mac("KVS", hp.kvStride()), mac("PCAP", hp.attendMax()), mac("BUDGET", hp.budget), mac("RATIO", hp.compress),
+                mac("KVS", hp.kvStride()), mac("BUDGET", hp.budget), mac("RATIO", hp.compress),
                 mac("HALF", @intFromBool(b.m > max_rows)), mac("KEYS", @intFromBool(keys)),
             };
             const qsa = [_]Macro{
@@ -1052,13 +1044,8 @@ pub const Model = struct {
                 if (md.nax) try b.kernel("attn_tile", &macros, .{ 0, hp.kv, 1 }, .{ 32, 2, 1 }, &binds) else try b.kernel("attn_walk", &macros, .{ 0, hp.kv, 1 }, .{ 32, 2, 1 }, &binds);
                 return b.linear(try b.w("attn_output.weight"), s.attn_out, s.y, .{ .halfs = true });
             }
-            try b.kernel("attn_score", &macros, .{ 1, hp.kv, 0 }, .{ 32, 8, 1 }, &.{
-                fx(0, s.q), sl(1, .kv_k, cache), fx(2, s.p), fx(3, b.ctl), fx(4, s.sel),
-            });
-            b.last().when = .per_key;
-            try b.kernel("attn_soft", &macros, .{ hp.heads, 0, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.p), fx(1, b.ctl), fx(2, s.sel) });
-            try b.kernel("attn_out", &macros, .{ hp.hd / 8, hp.kv, 0 }, .{ 512, 1, 1 }, &.{
-                fx(0, s.p), sl(1, .kv_v, cache), fx(2, s.qg), fx(3, s.attn_out), fx(4, b.ctl), fx(5, s.sel),
+            try b.kernel("attn_decode", &(macros ++ .{mac("SGS", 8)}), .{ hp.heads, 0, 1 }, .{ 32, 8, 1 }, &.{
+                fx(0, s.q), sl(1, .kv_k, cache), sl(2, .kv_v, cache), fx(3, s.qg), fx(4, s.attn_out), fx(5, b.ctl), fx(6, s.sel),
             });
             try b.linear(try b.w("attn_output.weight"), s.attn_out, s.y, .{});
         }
@@ -1454,9 +1441,6 @@ pub const Model = struct {
             var groups = step.launch.groups;
             if (step.when == .logits) {
                 if (!logits) continue;
-            } else if (step.when == .per_key) {
-                const simdgroups = step.launch.group[1];
-                groups[0] = (@min(pos + n, hp.attendMax()) + simdgroups - 1) / simdgroups;
             } else if (step.when != .always and !sparse) continue;
             if (step.when == .per_block) groups[0] = (blocks + step.launch.group[0] - 1) / step.launch.group[0];
             if (step.rows) |r| groups[r.axis] = (n * r.mul + r.per - 1) / r.per + r.plus;
