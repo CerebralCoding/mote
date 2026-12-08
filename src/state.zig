@@ -17,6 +17,16 @@ const gpa = std.heap.page_allocator;
 const tail = 256;
 /// What a draft costs, in forwards of one token: its pass of the MTP head and its row of the forward.
 const draft_cost = 0.4;
+/// What a draft copied from the text costs where there are matrix units: only its row of the forward. The other
+/// machines keep the cost they were measured with for a draft.
+const copy_cost = 0.3;
+/// The shortest run of tokens that must repeat for the tokens after its earlier occurrence to be drafted, and how far
+/// back the search looks.
+const copy_match = 3;
+const copy_window = 8192;
+/// How far back a run is followed, and the lengths its chances are told apart by: of 3 or 4 tokens, 5 to 7, 8 to 15, more.
+const copy_far = 32;
+const copy_buckets = 4;
 
 const Mark = struct {
     /// Tokens the state had seen.
@@ -36,8 +46,12 @@ pub const Slot = struct {
     drafts: [model.slots - 1]u32 = undefined,
     drafted: usize = 0,
     row: usize = 0,
-    /// How often a draft has come when those before it did, by its place in a run: a moving average.
+    /// How often a draft has come when those before it did, by its place in a run: a moving average, of the MTP
+    /// head's drafts and of those copied from the text. `copying`: the drafts of the last forward were copied.
     comes: [model.slots - 1]f32 = @splat(0.8),
+    copy_comes: [copy_buckets][model.slots - 1]f32 = .{ @splat(0.3), @splat(0.5), @splat(0.75), @splat(0.9) },
+    copying: bool = false,
+    bucket: usize = 0,
     /// Runs of drafts, drafts made and drafts that came, over the slot's life.
     runs: usize = 0,
     made: usize = 0,
@@ -78,7 +92,7 @@ pub const Slot = struct {
         const st = &self.st;
         if (self.row < self.drafted) {
             const came = self.drafts[self.row] == token;
-            const rate = &self.comes[self.row];
+            const rate = if (self.copying) &self.copy_comes[self.bucket][self.row] else &self.comes[self.row];
             rate.* += (@as(f32, @floatFromInt(@intFromBool(came))) - rate.*) / 16;
             if (came) {
                 self.row += 1;
@@ -89,26 +103,24 @@ pub const Slot = struct {
         }
         var ids: [model.slots]u32 = undefined;
         ids[0] = token;
-        var n: usize = 1;
-        // One more draft is worth its cost while the chance that it comes, those before it too, beats the
-        // tokens a forward's time the run makes without it. Every so often one more is made all the same: its
-        // chance is only known from trying.
-        var chance: f32 = 1;
-        var tokens: f32 = 1;
-        var time: f32 = 1;
+        // The drafts come from the MTP head, or from the text where it repeats (an edit, a quote, a list): from
+        // whichever makes more tokens a forward's time, the copy having no pass of the head to pay for.
+        var copy: [model.slots - 1]u32 = undefined;
+        const match = copied(st.ids.items, token, &copy);
+        const found = match.n;
+        self.bucket = match.bucket;
+        const room = @min(md.slots, md.ctx - st.ids.items.len);
+        const dyn = md.dev.dynamicCaching();
+        const by_head = if (md.hp.mtp) plan(&self.comes, if (dyn) draft_cost else 0.52, room) else Plan{ .n = 1, .rate = 1 };
+        const by_copy = plan(&self.copy_comes[self.bucket], if (dyn) copy_cost else 0.52, @min(room, 1 + found));
+        self.copying = by_copy.rate > by_head.rate;
+        var n = if (self.copying) by_copy.n else by_head.n;
+        // Every so often one more is made all the same: its chance is only known from trying.
         self.runs += 1;
-        var probe = self.runs % 16 == 0;
-        const cost: f32 = if (md.dev.dynamicCaching()) draft_cost else 0.52;
-        if (md.hp.mtp) while (n < ids.len and st.ids.items.len + n < md.ctx) : (n += 1) {
-            chance *= self.comes[n - 1];
-            if (chance * time < cost * tokens) {
-                if (!probe) break;
-                probe = false;
-            }
-            tokens += chance;
-            time += cost;
-            ids[n] = try md.draft(st, ids[n - 1], n - 1);
-        };
+        if (self.runs % 16 == 0 and n < (if (self.copying) @min(room, 1 + found) else if (md.hp.mtp) room else 1)) n += 1;
+        if (self.copying) {
+            @memcpy(ids[1..n], copy[0 .. n - 1]);
+        } else for (1..n) |i| ids[i] = try md.draft(st, ids[i - 1], i - 1);
         try md.forward(st, ids[0..n], 0, true);
         // The drafts stand once they come.
         st.ids.shrinkRetainingCapacity(st.ids.items.len - (n - 1));
@@ -117,6 +129,51 @@ pub const Slot = struct {
         self.drafted = n - 1;
         self.made += n - 1;
         self.row = 0;
+    }
+
+    const Plan = struct { n: usize, rate: f32 };
+
+    /// How many tokens a run has with a source of drafts that come as often as `comes` says (those before one too),
+    /// each costing `cost` forwards of one token, at most `limit` tokens: one more draft is worth its cost while the
+    /// chance that it comes beats the tokens a forward's time the run makes without it. And the tokens a forward's time
+    /// that makes.
+    fn plan(comes: []const f32, cost: f32, limit: usize) Plan {
+        var chance: f32 = 1;
+        var tokens: f32 = 1;
+        var time: f32 = 1;
+        var n: usize = 1;
+        while (n < limit) : (n += 1) {
+            chance *= comes[n - 1];
+            if (chance * time < cost * tokens) break;
+            tokens += chance;
+            time += cost;
+        }
+        return .{ .n = n, .rate = tokens / time };
+    }
+
+    /// The tokens that followed the longest earlier run of the text's last tokens (those of `ids` and `token`), the
+    /// latest of the longest, up to `out.len` of them, into `out`: how many, and how long the run is, as the bucket
+    /// its chance of coming is kept in: a repeat of a few tokens is a phrase that happens, one of many is a quote.
+    fn copied(ids: []const u32, token: u32, out: []u32) struct { n: usize, bucket: usize } {
+        var best: usize = 0;
+        var from: usize = 0;
+        // The latest token has nothing after it yet: the earlier runs end before it.
+        var at = ids.len -| 2;
+        const stop = ids.len -| copy_window;
+        // `ids[at]` would be the run's last token; the run goes back from it as far as the text before does.
+        while (at > stop and best < copy_far) : (at -= 1) {
+            if (ids[at - 1] != ids[ids.len - 1] or ids[at] != token) continue;
+            var len: usize = 2;
+            while (len < copy_far and at >= len and ids[at - len] == ids[ids.len - len]) len += 1;
+            if (len > best) {
+                best = len;
+                from = at + 1;
+            }
+        }
+        if (best < copy_match) return .{ .n = 0, .bucket = 0 };
+        const n = @min(ids.len - from, out.len);
+        @memcpy(out[0..n], ids[from..][0..n]);
+        return .{ .n = n, .bucket = if (best < 5) 0 else if (best < 8) 1 else if (best < 16) 2 else 3 };
     }
 
     /// Keeps `state`, the recurrent state after `pos` tokens.

@@ -39,9 +39,19 @@ const min_ctx = 4096;
 /// What else holds GPU memory once a model has loaded: the conversations its caller keeps (a `State` each) and the
 /// caller's own buffers (the vision tower's). The context, when none is asked for, and the chunk are fitted to it.
 pub const Fit = struct { conversations: usize = 1, extra: usize = 0 };
-/// Copies of the recurrent state a conversation holds (kernels/model.h `cur`): a forward of up to this many rows
-/// can be cut back to any of them, which is how drafted tokens are checked.
-pub const slots = 4;
+/// The most copies of the recurrent state a conversation holds (kernels/model.h `cur`): a forward of up to this many
+/// rows can be cut back to any of them, which is how drafted tokens are checked. A machine holds as many as `Model.slots`
+/// says: the copies are tens of megabytes each, a conversation's, so a small machine holds fewer.
+pub const slots = 6;
+/// The copies a machine holds when its memory is small.
+const few_slots = 4;
+/// The most threadgroups sharing a KV head's keys in `attn_decode`.
+const attn_splits_max = 64;
+/// `qsa_score`: simdgroups of a threadgroup, and blocks a simdgroup scores in turn (a threadgroup takes 32 of them).
+const qsa_score_sgs = 8;
+const qsa_score_blocks = 4;
+/// The memory a machine needs to hold all `slots`: its GPU working set.
+const slots_memory = 20 << 30;
 const rope_pairs = 32;
 /// Logits per `logit_stats` chunk.
 const chunk = 512;
@@ -170,7 +180,7 @@ pub const Hparams = struct {
             .mults = f.getArray(p ++ "ple.layer_multipliers") orelse return error.MissingMetadata,
         };
         // What the kernels assume beyond their macros.
-        if (hp.heads % hp.kv != 0 or hp.heads / hp.kv > 32 or hp.hd % 8 != 0 or hp.rope != 2 * rope_pairs or hp.rope > hp.idx_dim or hp.idx_dim % 32 != 0 or hp.budget % hp.compress != 0 or hp.nv % hp.nk != 0 or hp.ngram < 2 or hp.ngram > 8 or !std.math.isPowerOfTwo(hp.dk) or hp.dk < 32 or hp.dk > 512 or
+        if (hp.heads % hp.kv != 0 or hp.heads / hp.kv > 8 or hp.hd % 128 != 0 or hp.hd % 8 != 0 or hp.rope != 2 * rope_pairs or hp.rope > hp.idx_dim or hp.idx_dim % 32 != 0 or hp.budget % hp.compress != 0 or hp.nv % hp.nk != 0 or hp.ngram < 2 or hp.ngram > 8 or !std.math.isPowerOfTwo(hp.dk) or hp.dk < 32 or hp.dk > 512 or
             hp.ple_heads > max_heads or hp.sizes.len != hp.ple_heads or hp.offsets.len != hp.ple_heads or hp.mults.len != hp.ngram) return error.UnsupportedModel;
         return hp;
     }
@@ -252,14 +262,14 @@ pub const State = struct {
     /// What `init` allocates.
     pub fn bytes(md: *const Model) usize {
         const hp = md.hp;
-        return slots * (hp.gdnState() + hp.histBytes()) + md.ctx * (2 * hp.kvStride() + hp.idxStride()) * 2 + md.ctx / hp.compress * hp.idxStride() * 2;
+        return md.slots * (hp.gdnState() + hp.histBytes()) + md.ctx * (2 * hp.kvStride() + hp.idxStride()) * 2 + md.ctx / hp.compress * hp.idxStride() * 2;
     }
 
     pub fn init(md: *const Model) !State {
         const hp = md.hp;
         return .{
-            .gdn = try md.dev.buffer(slots * hp.gdnState()),
-            .hist = try md.dev.buffer(slots * hp.histBytes()),
+            .gdn = try md.dev.buffer(md.slots * hp.gdnState()),
+            .hist = try md.dev.buffer(md.slots * hp.histBytes()),
             .kv_k = try md.dev.buffer(md.ctx * hp.kvStride() * 2),
             .kv_v = try md.dev.buffer(md.ctx * hp.kvStride() * 2),
             .idx_k = try md.dev.buffer(md.ctx * hp.idxStride() * 2),
@@ -330,27 +340,45 @@ const Step = struct {
     }
 };
 
+/// What a bind names for the waits: a buffer whatever the offset, a slot of the state for the running conversation's.
+fn bindKey(bind: Bind) usize {
+    return switch (bind.src) {
+        .fixed => |b| @intFromPtr(b.id),
+        .slot => |s| @intFromEnum(s) + 1,
+    };
+}
+
+/// Whether two steps touch a buffer one of them writes: they then keep their order.
+fn conflict(a: *const Step, b: *const Step) bool {
+    for (a.binds) |x| for (b.binds) |y| {
+        if (bindKey(x) == bindKey(y) and (a.writes(x) or b.writes(y))) return true;
+    };
+    return false;
+}
+
+/// Moves each step from `from` on up behind the last step it conflicts with, to wait with the steps there, not
+/// after them: the MTP head's first steps then run beside the readout's matvec.
+fn hoist(steps: []Step, from: usize) void {
+    for (from..steps.len) |i| {
+        var at = i;
+        while (at > 0 and !conflict(&steps[at - 1], &steps[i])) at -= 1;
+        std.mem.rotate(Step, steps[at .. i + 1], i - at);
+    }
+}
+
 /// Sets `wait` on each step that reads a buffer a step since the last waiting one wrote, or writes one such a step
 /// read or wrote: a buffer whatever the offset, and a slot of the state for the running conversation's.
 fn markWaits(steps: []Step) void {
-    const key = struct {
-        fn key(bind: Bind) usize {
-            return switch (bind.src) {
-                .fixed => |b| @intFromPtr(b.id),
-                .slot => |s| @intFromEnum(s) + 1,
-            };
-        }
-    }.key;
     var seen: [64]struct { buf: usize, wrote: bool } = undefined;
     var n: usize = 0;
     for (steps) |*step| {
         step.wait = n + step.binds.len > seen.len;
         for (step.binds) |bind| {
-            for (seen[0..n]) |s| step.wait = step.wait or (s.buf == key(bind) and (s.wrote or step.writes(bind)));
+            for (seen[0..n]) |s| step.wait = step.wait or (s.buf == bindKey(bind) and (s.wrote or step.writes(bind)));
         }
         if (step.wait) n = 0;
         for (step.binds) |bind| {
-            seen[n] = .{ .buf = key(bind), .wrote = step.writes(bind) };
+            seen[n] = .{ .buf = bindKey(bind), .wrote = step.writes(bind) };
             n += 1;
         }
     }
@@ -399,8 +427,8 @@ const Program = enum(usize) {
 
     const count = slots + 5;
 
-    fn of(n: usize) Program {
-        return if (n <= slots) @enumFromInt(n - 1) else if (n <= max_rows) .few else .chunk;
+    fn of(n: usize, live: usize) Program {
+        return if (n <= live) @enumFromInt(n - 1) else if (n <= max_rows) .few else .chunk;
     }
 
     fn rows(p: Program, chunk_rows: usize) usize {
@@ -413,8 +441,8 @@ const Program = enum(usize) {
     }
 
     /// Slots of the recurrent state its kernels leave: the chunk family knows the first only.
-    fn states(p: Program) usize {
-        return if (p == .chunk or p == .chunk_small) 1 else slots;
+    fn states(p: Program, live: usize) usize {
+        return if (p == .chunk or p == .chunk_small) 1 else live;
     }
 };
 
@@ -433,6 +461,8 @@ const Scratch = struct {
     v_raw: Buf,
     q: Buf,
     attn_out: Buf,
+    /// Each query head's partial softmaxes, of `attn_splits_max` splits at most.
+    attn_part: Buf,
     iq: Buf,
     ik: Buf,
     idx_q: Buf,
@@ -508,6 +538,10 @@ pub const Model = struct {
     programs: [Program.count]?[]const Step = @splat(null),
     /// The GPU has matrix units (an M5 or later): the chunk family's attention is the kernel that feeds them.
     nax: bool,
+    /// The GPU's cores (0: unknown).
+    cores: usize,
+    /// Copies of the recurrent state a conversation holds on this machine, at most `slots`.
+    slots: usize,
     /// Where `stageNgrams` keeps the table rows it reads.
     ngram_rows: []u64,
     /// MOTE_PROFILE: GPU time by kernel for each program, from running every dispatch as a command
@@ -550,6 +584,8 @@ pub const Model = struct {
             .head_ctl = try dev.buffer(@sizeOf(Ctl)),
             .inv_freq = undefined,
             .nax = dev.matrixUnits(),
+            .cores = dev.cores(),
+            .slots = if (dev.recommendedMaxWorkingSetSize() >= slots_memory) slots else few_slots,
             .ngram_rows = try gpa.alloc(u64, max_chunk_rows * hp.ple_heads),
             .profile = if (std.c.getenv("MOTE_PROFILE") != null) @splat(.empty) else null,
         };
@@ -677,6 +713,7 @@ pub const Model = struct {
             .v_raw = try f(d, r * hp.kv * hp.hd),
             .q = try f(d, r * hp.heads * hp.hd),
             .attn_out = try f(d, r * hp.heads * hp.hd),
+            .attn_part = try f(d, max_rows * hp.heads * attn_splits_max * (hp.hd + 4)),
             .iq = try f(d, r * hp.idx_heads * hp.idx_dim),
             .ik = try f(d, r * hp.idx_dim),
             .idx_q = try f(d, r * hp.idx_heads * hp.idx_dim),
@@ -1034,7 +1071,7 @@ pub const Model = struct {
                 fx(8, b.ctl),
             });
             if (keys) return;
-            try b.kernel("qsa_score", &qsa, .{ 1, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.idx_q), sl(1, .idx_b, idx), fx(2, s.scores), fx(3, b.ctl) });
+            try b.kernel("qsa_score", &(qsa ++ .{ mac("SGS", qsa_score_sgs), mac("BPS", qsa_score_blocks) }), .{ 1, 0, 1 }, .{ 32, qsa_score_sgs, 1 }, &.{ fx(0, s.idx_q), sl(1, .idx_b, idx), fx(2, s.scores), fx(3, b.ctl) });
             b.last().when = .per_block;
             try b.kernel("qsa_select", &qsa, .{ 0, 1, 1 }, .{ 256, 1, 1 }, &.{ fx(0, s.scores), fx(1, s.sel), fx(2, b.ctl) });
             b.last().when = .sparse;
@@ -1044,9 +1081,15 @@ pub const Model = struct {
                 if (md.nax) try b.kernel("attn_tile", &macros, .{ 0, hp.kv, 1 }, .{ 32, 2, 1 }, &binds) else try b.kernel("attn_walk", &macros, .{ 0, hp.kv, 1 }, .{ 32, 2, 1 }, &binds);
                 return b.linear(try b.w("attn_output.weight"), s.attn_out, s.y, .{ .halfs = true });
             }
-            try b.kernel("attn_decode", &(macros ++ .{mac("SGS", 8)}), .{ hp.heads, 0, 1 }, .{ 32, 8, 1 }, &.{
-                fx(0, s.q), sl(1, .kv_k, cache), sl(2, .kv_v, cache), fx(3, s.qg), fx(4, s.attn_out), fx(5, b.ctl), fx(6, s.sel),
+            // A KV head's keys are read once for all its query heads, a simdgroup of a threadgroup each; `splits`
+            // threadgroups a (KV head, row) share its keys, and a combine merges their partial softmaxes.
+            const by_cores = std.math.floorPowerOfTwo(usize, @max(md.cores / hp.kv, 1));
+            const splits = std.math.clamp(by_cores, 2, attn_splits_max);
+            const part = [_]Macro{mac("SPLITS", splits)};
+            try b.kernel("attn_decode", &(macros ++ part), .{ hp.kv, 0, splits }, .{ 32, hp.heads / hp.kv, 1 }, &.{
+                fx(0, s.q), sl(1, .kv_k, cache), sl(2, .kv_v, cache), fx(3, s.attn_part), fx(4, b.ctl), fx(5, s.sel),
             });
+            try b.kernel("attn_combine", &(macros ++ part), .{ hp.heads, 0, 1 }, .{ hp.hd / 4, 1, 1 }, &.{ fx(0, s.attn_part), fx(1, s.qg), fx(2, s.attn_out), fx(3, b.ctl) });
             try b.linear(try b.w("attn_output.weight"), s.attn_out, s.y, .{});
         }
 
@@ -1146,7 +1189,7 @@ pub const Model = struct {
             const s = &md.scratch;
             try b.hcRead(norm, down, up, add_y);
             try b.linear(md.weight("output.weight") catch try md.weight("token_embd.weight"), s.x, s.logits, .{});
-            try b.kernel("logit_stats", &.{ mac("VOCAB", hp.vocab), mac("CHUNK", chunk) }, .{ ((hp.vocab + chunk - 1) / chunk + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.logits), fx(1, s.stats) });
+            try b.kernel("logit_stats", &.{ mac("VOCAB", hp.vocab), mac("CHUNK", chunk) }, .{ ((hp.vocab + chunk - 1) / chunk + 1) / 2, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.logits), fx(1, s.stats) });
         }
 
         /// The MTP head (its block is the prefix, its control block the builder's). A row is the token at a
@@ -1241,7 +1284,7 @@ pub const Model = struct {
         const hp = md.hp;
         const s = &md.scratch;
         const tile: usize = if (md.nax) kernels.MOE_TILE_ROWS else if (which == .chunk_small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
-        var b = Builder{ .md = md, .m = which.rows(md.chunk_rows), .slots = which.states(), .ctl = md.ctl, .tile = tile, .small = which == .chunk_small };
+        var b = Builder{ .md = md, .m = which.rows(md.chunk_rows), .slots = which.states(md.slots), .ctl = md.ctl, .tile = tile, .small = which == .chunk_small };
         var prefix: [16]u8 = undefined;
         // Where a slot of the state keeps the last token's streams.
         const last = hp.reach() * hp.hc * hp.dim * 4;
@@ -1290,7 +1333,9 @@ pub const Model = struct {
         if (hp.mtp) {
             b.ctl = md.head_ctl;
             b.prefix = try std.fmt.bufPrint(&prefix, "blk.{d}.", .{hp.layers});
+            const head_from = b.steps.items.len;
             try b.head(false, sl(2, .hist, last));
+            hoist(b.steps.items, head_from);
         }
         markWaits(b.steps.items);
         md.programs[@intFromEnum(which)] = try b.steps.toOwnedSlice(md.gpa);
@@ -1306,7 +1351,7 @@ pub const Model = struct {
         const pos = st.ids.items.len;
         std.debug.assert(ids.len >= 1 and ids.len <= md.chunk_rows and keep < ids.len and (keep == 0 or ids.len > max_rows));
         if (pos + ids.len > md.ctx) return error.ContextFull;
-        var which = Program.of(ids.len);
+        var which = Program.of(ids.len, md.slots);
         const small_cap: usize = if (md.nax) nax_small_chunk_rows else small_chunk_rows;
         if (which == .chunk and ids.len <= small_cap) which = .chunk_small;
         // A chunk starts from the first slot.
@@ -1354,7 +1399,7 @@ pub const Model = struct {
         md.stageEmbd(ids, false);
         try md.run(which, st, pos, ids.len, logits);
         try st.ids.appendSlice(md.gpa, ids);
-        st.cur = @intCast(@min(ids.len, which.states()) - 1);
+        st.cur = @intCast(@min(ids.len, which.states(md.slots)) - 1);
     }
 
     /// The MTP head's pick of the token after `token`, which follows the state's tokens and the `ahead` the head
@@ -1442,7 +1487,7 @@ pub const Model = struct {
             if (step.when == .logits) {
                 if (!logits) continue;
             } else if (step.when != .always and !sparse) continue;
-            if (step.when == .per_block) groups[0] = (blocks + step.launch.group[0] - 1) / step.launch.group[0];
+            if (step.when == .per_block) groups[0] = (blocks + qsa_score_sgs * qsa_score_blocks - 1) / (qsa_score_sgs * qsa_score_blocks);
             if (step.rows) |r| groups[r.axis] = (n * r.mul + r.per - 1) / r.per + r.plus;
             cmds.setPipeline(step.launch.pipeline);
             for (step.binds) |bind| cmds.setBuffer(switch (bind.src) {
@@ -1514,12 +1559,16 @@ pub const Model = struct {
             .heads = hp.ple_heads,
         };
         if (ids.len <= 8) {
-            dispatch_apply_f(ids.len * hp.ple_heads, null, &ctx, struct {
+            const row = struct {
                 fn work(p: ?*anyopaque, i: usize) callconv(.c) void {
                     const c: *const Ctx = @ptrCast(@alignCast(p));
                     @memcpy(c.dst[i * c.row ..][0..c.row], c.src[c.rows[i] * c.row ..][0..c.row]);
                 }
-            }.work);
+            }.work;
+            // A decode step's few rows are copied sooner than a queue's workers wake.
+            if (ids.len <= 4) {
+                for (0..ids.len * hp.ple_heads) |i| row(&ctx, i);
+            } else dispatch_apply_f(ids.len * hp.ple_heads, null, &ctx, row);
         } else {
             // Chunk by token so dispatch_apply_f avoids tens of thousands of tiny callbacks and objc_msgSend calls.
             dispatch_apply_f(ids.len, null, &ctx, struct {
@@ -1551,7 +1600,9 @@ pub const Model = struct {
         };
         const row = kernels.rowBytes(md.embd.ty, md.hp.dim);
         var job = Job{ .md = md, .ids = ids, .to = md.scratch.embd_rows.bytes()[@intFromBool(head) * md.chunk_rows * row ..] };
-        dispatch_apply_f(ids.len, null, &job, Job.copy);
+        if (ids.len <= 4) {
+            for (0..ids.len) |i| Job.copy(&job, i);
+        } else dispatch_apply_f(ids.len, null, &job, Job.copy);
     }
 
     /// Touches every page of the n-gram table and the token embedding, so that a row is a copy from memory: on its

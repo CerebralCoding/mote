@@ -23,7 +23,7 @@ if [ "$(cat .zig-toolchain/.version 2>/dev/null)" != "$ZIG_VERSION" ] || [ ! -x 
 fi
 MODE=Debug
 if [ "$1" = release ] || [ "$1" = test ]; then MODE=ReleaseFast; fi
-FLAGS="-O $MODE -lc -lobjc -framework Metal -framework Foundation -framework CoreGraphics -framework ImageIO"
+FLAGS="-O $MODE -lc -lobjc -framework Metal -framework IOKit -framework Foundation -framework CoreGraphics -framework ImageIO"
 if [ "$1" = test ]; then
     MOTE_KERNELS="$PWD/kernels" "$ZIG" test --dep mote -Mroot=tests/quants.zig -Mmote=src/main.zig $FLAGS
 else

@@ -12,6 +12,10 @@ extern "objc" fn objc_msgSend() void;
 extern "objc" fn objc_autoreleasePoolPush() ?*anyopaque;
 extern "objc" fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
 extern "Metal" fn MTLCreateSystemDefaultDevice() Id;
+extern "IOKit" fn IOServiceMatching(name: [*:0]const u8) ?*anyopaque;
+extern "IOKit" fn IOServiceGetMatchingService(main_port: u32, matching: ?*anyopaque) u32;
+extern "IOKit" fn IORegistryEntryCreateCFProperty(entry: u32, key: Id, allocator: ?*anyopaque, options: u32) Id;
+extern "IOKit" fn IOObjectRelease(obj: u32) c_int;
 
 /// `[target sel:args...]` returning `R`. The selector is looked up once: a forward sends thousands.
 pub fn msg(comptime R: type, target: Id, comptime sel: [:0]const u8, args: anytype) R {
@@ -127,6 +131,18 @@ pub const Device = struct {
         var end = at;
         while (end < arch.len and std.ascii.isDigit(arch[end])) end += 1;
         return std.fmt.parseInt(usize, arch[at..end], 10) catch 0;
+    }
+
+    /// GPU cores, as the registry's accelerator has them (0 if it does not say).
+    pub fn cores(_: Device) usize {
+        const pool = Pool.open();
+        defer pool.close();
+        const service = IOServiceGetMatchingService(0, IOServiceMatching("AGXAccelerator"));
+        if (service == 0) return 0;
+        defer _ = IOObjectRelease(service);
+        const count = IORegistryEntryCreateCFProperty(service, nsString("gpu-core-count"), null, 0) orelse return 0;
+        defer release(count);
+        return msg(usize, count, "unsignedLongValue", .{});
     }
 
     /// Whether the GPU has Dynamic Caching (M3 / generation 15 on): M1/M2 have smaller static threadgroup limits.
