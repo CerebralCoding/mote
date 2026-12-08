@@ -2,8 +2,9 @@
 //! GSQ-RCO packs, downloaded. A pack named (`mote UD-IQ2_XXS`) is the one on this Mac, or downloaded; `mote models`
 //! lists them all.
 const std = @import("std");
+const builtin = @import("builtin");
 const gguf = @import("gguf.zig");
-const metal = @import("metal.zig");
+const metal = @import("gpu.zig");
 const model = @import("model.zig");
 const os = @import("os.zig");
 const c = std.c;
@@ -281,8 +282,8 @@ fn fetch(gpa: std.mem.Allocator, home: []const u8, pack: Pack) ![]const u8 {
     }
     for (files.items) |file| os.makeDirs(file.path);
     var disk: Statfs = undefined;
-    if (statfs(dir, &disk) == 0 and disk.bavail * disk.bsize < missing) {
-        os.out("{s} has {d} GB free and the pack needs {d} GB: make room, or make ~/.mote/models a link to a larger disk.\n", .{ dir, disk.bavail * disk.bsize >> 30, (missing + (1 << 29)) >> 30 });
+    if ((if (builtin.os.tag == .macos) statfs(dir, &disk) else statvfs(dir, &disk)) == 0 and disk.free() < missing) {
+        os.out("{s} has {d} GB free and the pack needs {d} GB: make room, or make ~/.mote/models a link to a larger disk.\n", .{ dir, disk.free() >> 30, (missing + (1 << 29)) >> 30 });
         std.process.exit(1);
     }
     for (files.items) |file| {
@@ -314,10 +315,31 @@ fn fetch(gpa: std.mem.Allocator, home: []const u8, pack: Pack) ![]const u8 {
 const File = struct { name: []const u8, bytes: u64, path: [:0]u8 = undefined, part: [:0]u8 = undefined };
 
 fn size(path: [*:0]const u8) ?u64 {
-    var st: c.Stat = undefined;
-    return if (c.stat(path, &st) == 0) @intCast(st.size) else null;
+    return os.statSize(path);
 }
 
-/// macOS's `struct statfs`, as far as the free space; the rest is its names.
-const Statfs = extern struct { bsize: u32, iosize: i32, blocks: u64, bfree: u64, bavail: u64, rest: [2136]u8 };
+/// The file system's free space: macOS's `struct statfs` (as far as the space; the rest is its names) or Linux's
+/// `struct statvfs`.
+const Statfs = if (builtin.os.tag == .macos) extern struct {
+    bsize: u32,
+    iosize: i32,
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    rest: [2136]u8,
+    fn free(self: Statfs) u64 {
+        return self.bavail * self.bsize;
+    }
+} else extern struct {
+    bsize: u64,
+    frsize: u64,
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    rest: [256]u8,
+    fn free(self: Statfs) u64 {
+        return self.bavail * self.frsize;
+    }
+};
 extern "c" fn statfs(path: [*:0]const u8, buf: *Statfs) c_int;
+extern "c" fn statvfs(path: [*:0]const u8, buf: *Statfs) c_int;

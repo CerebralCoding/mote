@@ -5,7 +5,7 @@
 const std = @import("std");
 const gguf = @import("gguf.zig");
 const quants = @import("quants.zig");
-const metal = @import("metal.zig");
+const metal = @import("gpu.zig");
 const kernels = @import("kernels.zig");
 const os = @import("os.zig");
 
@@ -28,8 +28,12 @@ const nax_small_chunk_rows = 768;
 const chunk_step = 256;
 /// Bytes of scratch a chunk row takes, measured (538 KB), and the share of the GPU's working set the load aims to
 /// stay under: past it the machine swaps.
-const scratch_row_bytes = 560 << 10;
+const scratch_row_bytes = 585 << 10;
 pub const working_set_share = 0.8;
+/// Bytes of the scratch's `xq`: the most rows of activations an integer matvec reads, quantized.
+const xq_bytes = 256 << 10;
+/// The marks a conversation is given room for on a card: the two near the end of its prompt and a few periodic ones.
+const cuda_marks = 4;
 /// The context when none is asked for, at most: less where the memory left holds less (`Fit`).
 pub const default_ctx = 131072;
 /// Chunk rows a context chosen for the memory leaves room for, and the shortest such context.
@@ -58,7 +62,6 @@ const chunk = 512;
 /// The most n-gram hash heads a model may have.
 const max_heads = 64;
 /// libdispatch's parallel for (queue null: the default pool).
-extern "c" fn dispatch_apply_f(iterations: usize, queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void;
 /// Threads of the kernels that reduce a whole vector in one threadgroup.
 const wide = 1024;
 /// Steps of a forward committed on their own, first: the GPU runs them while the CPU encodes the rest, which takes
@@ -321,6 +324,9 @@ const Bind = struct {
     off: usize = 0,
 };
 
+/// Activation rows as the scratch's `xq` holds them: whose, and their shape.
+const Quantized = struct { x: usize, k: usize, xs: usize, rows: usize };
+
 const Step = struct {
     name: []const u8,
     launch: kernels.Launch,
@@ -343,7 +349,7 @@ const Step = struct {
 /// What a bind names for the waits: a buffer whatever the offset, a slot of the state for the running conversation's.
 fn bindKey(bind: Bind) usize {
     return switch (bind.src) {
-        .fixed => |b| @intFromPtr(b.id),
+        .fixed => |b| b.key(),
         .slot => |s| @intFromEnum(s) + 1,
     };
 }
@@ -470,6 +476,12 @@ const Scratch = struct {
     sel: Buf,
     route: Buf,
     pick: Buf,
+    /// CUDA: the activations of the integer matvecs, quantized (`Builder.activations`).
+    xq: Buf,
+    /// CUDA: a chunk's rows (the widest a gemm reads: the streams) and its pairs' hidden rows, quantized for the integer
+    /// gemms and MoE banks.
+    qx: Buf,
+    qh: Buf,
     shared_gate: Buf,
     sh_gate: Buf,
     sh_hidden: Buf,
@@ -580,8 +592,8 @@ pub const Model = struct {
             .table = table,
             .embd = embd,
             .scratch = undefined,
-            .ctl = try dev.buffer(@sizeOf(Ctl)),
-            .head_ctl = try dev.buffer(@sizeOf(Ctl)),
+            .ctl = try dev.hostBuffer(@sizeOf(Ctl)),
+            .head_ctl = try dev.hostBuffer(@sizeOf(Ctl)),
             .inv_freq = undefined,
             .nax = dev.matrixUnits(),
             .cores = dev.cores(),
@@ -644,7 +656,7 @@ pub const Model = struct {
         for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
             if (isParam(name, t)) total += @intCast(t.elems());
         }
-        md.params = try md.dev.buffer(total * 4);
+        md.params = try md.dev.hostBuffer(total * 4);
         const dst = md.params.as(f32);
         var at: usize = 0;
         for (md.file.tensors.keys(), md.file.tensors.values()) |name, t| {
@@ -654,6 +666,7 @@ pub const Model = struct {
             try md.param_at.put(md.gpa, name, at * 4);
             at += n;
         }
+        md.dev.publish(md.params, 0, total * 4);
     }
 
     /// The tensors kernels read as plain floats: norms, biases, per-head vectors and the conv kernels.
@@ -663,7 +676,12 @@ pub const Model = struct {
 
     /// The share of the GPU's working set the load aims to stay under, less what is allocated and `fit.extra`.
     fn free(md: *const Model, fit: Fit) usize {
-        const budget: usize = @intFromFloat(@as(f64, @floatFromInt(md.dev.recommendedMaxWorkingSetSize())) * working_set_share);
+        // A card's memory has nowhere to spill: it keeps the whole of it, less the marks (`state.zig`) its conversations
+        // will take, copies of the recurrent state made as requests come.
+        const budget: usize = if (metal.is_cuda)
+            md.dev.recommendedMaxWorkingSetSize() -| fit.conversations * cuda_marks * (md.hp.gdnState() + md.hp.histBytes())
+        else
+            @intFromFloat(@as(f64, @floatFromInt(md.dev.recommendedMaxWorkingSetSize())) * working_set_share);
         return budget -| md.dev.currentAllocatedSize() -| fit.extra;
     }
 
@@ -721,6 +739,9 @@ pub const Model = struct {
             .sel = try f(d, r * (hp.budget / hp.compress)),
             .route = try f(d, r * hp.experts),
             .pick = try f(d, r * hp.picks * 2),
+            .xq = try d.buffer(xq_bytes),
+            .qx = try d.buffer(if (metal.is_cuda) r * (streams / 32) * 48 else 16),
+            .qh = try d.buffer(if (metal.is_cuda) r * hp.picks * (hp.ffn / 32) * 48 else 16),
             .shared_gate = try f(d, r),
             .sh_gate = try f(d, r * hp.shared_ffn),
             .sh_hidden = try f(d, r * hp.shared_ffn),
@@ -728,15 +749,15 @@ pub const Model = struct {
             .ex_gate = try f(d, r * hp.picks * hp.ffn),
             .ex_hidden = try f(d, r * hp.picks * hp.ffn),
             .ex_out = try f(d, r * hp.picks * hp.dim),
-            .ngrams = try d.buffer(r * hp.ple_heads * kernels.rowBytes(md.table.ty, hp.ple_row)),
-            .embd_rows = try d.buffer(2 * r * kernels.rowBytes(md.embd.ty, hp.dim)),
+            .ngrams = try d.hostBuffer(r * hp.ple_heads * kernels.rowBytes(md.table.ty, hp.ple_row)),
+            .embd_rows = try d.hostBuffer(2 * r * kernels.rowBytes(md.embd.ty, hp.dim)),
             .emb = try f(d, r * hp.ple_heads * hp.ple_row),
             .ple_key = try f(d, r * streams),
             .ple_value = try f(d, r * hp.dim),
             .gv = try f(d, r * streams),
             .gn = try f(d, r * streams),
-            .logits = try f(d, max_rows * hp.vocab),
-            .stats = try f(d, max_rows * 2 * ((hp.vocab + chunk - 1) / chunk)),
+            .logits = try d.hostBuffer(max_rows * hp.vocab * 4),
+            .stats = try d.hostBuffer(max_rows * 2 * ((hp.vocab + chunk - 1) / chunk) * 4),
             .eh = try d.buffer(if (hp.mtp) r * hp.hc * 2 * hp.dim * 2 else 16),
             .xh = try d.buffer(r * hp.dim * 2),
             .ah = try d.buffer(r * streams * 2),
@@ -784,11 +805,27 @@ pub const Model = struct {
         /// The last block was a row family's MoE, whose output the next `streams` sums from its parts.
         moe_y: bool = false,
         steps: std.ArrayList(Step) = .empty,
+        /// CUDA: what `xq` holds as the last step left it, to be used again by a matvec of the same activations.
+        quant: ?Quantized = null,
         /// "blk.<layer>." while a block is being built.
         prefix: []const u8 = "",
 
         fn add(b: *Builder, name: []const u8, launch: kernels.Launch, binds: []const Bind) !void {
             try b.steps.append(b.md.gpa, .{ .name = name, .launch = launch, .binds = try b.md.gpa.dupe(Bind, binds) });
+            b.quant = null;
+        }
+
+        /// A matvec of `mat` over `x`: the bind of its argument 1. Where the integer kernel runs it, that is the
+        /// activations quantized, a step of their own unless the last matvec's are those (`mat` is marked for them).
+        fn activations(b: *Builder, mat: *kernels.Mat, x: Buf) !Bind {
+            if (!kernels.Kernels.dp4a(mat.*)) return fx(1, x);
+            const want = Quantized{ .x = x.key(), .k = mat.k, .xs = if (mat.xs == 0) mat.k else mat.xs, .rows = kernels.Kernels.quantRows(mat.*) };
+            if (!std.meta.eql(b.quant, want)) {
+                try b.add("quant_x", try b.md.ker.quantX(want.k, want.xs, want.rows, false), &.{ fx(0, x), fx(1, b.md.scratch.xq) });
+                b.quant = want;
+            }
+            mat.quantized = true;
+            return fx(1, b.md.scratch.xq);
         }
 
         /// The step just added.
@@ -837,7 +874,7 @@ pub const Model = struct {
                 .{ .index = 1, .src = .{ .fixed = x }, .off = i * wt.k * 4 },
                 .{ .index = 2, .src = .{ .fixed = out }, .off = i * n * 4 },
             });
-            const launch = try b.md.ker.matvec(.{
+            var mat = kernels.Mat{
                 .ty = wt.ty,
                 .k = wt.k,
                 .n = n,
@@ -850,11 +887,14 @@ pub const Model = struct {
                 .picks = if (o.picks) hp.picks else 0,
                 .own_rows = o.own_rows,
                 .pair = o.pair != null,
-            });
+            };
+            const x_bind = try b.activations(&mat, x);
+            const quantized = b.quant;
+            const launch = try b.md.ker.matvec(mat);
             var binds: [5]Bind = undefined;
             var nb: usize = 3;
             binds[0] = .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off };
-            binds[1] = fx(1, x);
+            binds[1] = x_bind;
             binds[2] = fx(2, out);
             if (o.gate) |g| {
                 binds[nb] = fx(3, g);
@@ -868,6 +908,7 @@ pub const Model = struct {
                 nb += 1;
             }
             try b.add(wt.leaf, launch, binds[0..nb]);
+            b.quant = quantized;
         }
 
         /// out = silu(x gate^T) * (x up^T), a SwiGLU's first half: one kernel over a few rows where the two weights are
@@ -885,6 +926,24 @@ pub const Model = struct {
             const md = b.md;
             const s = &md.scratch;
             const direct = b.small and !md.nax and wt.k % 64 == 0;
+            if (kernels.Kernels.intMma(wt.ty) and wt.k % kernels.INT_K == 0) {
+                // In integers: the rows quantized (once for the gemms that read the same), the weight as it is.
+                const half_in = o.halfs or x.id == s.x.id or x.id == s.hn.id;
+                const src = if (o.halfs) x else if (x.id == s.x.id) s.xh else if (x.id == s.hn.id) s.hn else x;
+                try b.quantize(src, s.qx, wt.k, o.per, half_in);
+                const quantized = b.quant;
+                var ibinds: [5]Bind = .{ fx(0, s.qx), .{ .index = 1, .src = .{ .fixed = wt.buf }, .off = wt.off }, fx(2, out), undefined, undefined };
+                var inb: usize = 3;
+                if (o.gate) |g| {
+                    ibinds[inb] = fx(3, g);
+                    inb += 1;
+                }
+                ibinds[inb] = fx(4, b.ctl);
+                try b.add(wt.leaf, try md.ker.gemmInt(wt.ty, wt.k, wt.rows, o.act, md.hp.hc, md.hp.low, o.half_out, o.per), ibinds[0 .. inb + 1]);
+                b.last().rows = .{ .axis = 1, .per = kernels.GEMM_INT_ROWS, .mul = o.per };
+                b.quant = quantized;
+                return;
+            }
             if (!direct) try b.add("dequant", try md.ker.dequantHalf(wt.ty, wt.k * wt.rows), &.{ .{ .index = 0, .src = .{ .fixed = wt.buf }, .off = wt.off }, fx(1, s.wh) });
             // x and the normed streams come as halfs from the kernels that made them.
             const a = if (o.halfs) x else if (x.id == s.x.id) s.xh else if (x.id == s.hn.id) s.hn else s.ah;
@@ -907,7 +966,7 @@ pub const Model = struct {
                 return;
             }
             // On short NAX chunks, small-N / large-K projections leave most GPU cores idle: split K into s.ex_out.
-            if (b.small and md.nax and o.per == 1 and @intFromEnum(o.act) <= @intFromEnum(kernels.Act.swiglu) and wt.rows % 4 == 0) {
+            if (b.small and md.nax and !metal.is_cuda and o.per == 1 and @intFromEnum(o.act) <= @intFromEnum(kernels.Act.swiglu) and wt.rows % 4 == 0) {
                 const cfg: ?struct { sk: usize, tm: usize, tn: usize, sgs: usize } =
                     if (wt.k >= 8192 and wt.rows <= 512) .{ .sk = 8, .tm = 32, .tn = 32, .sgs = 2 }
                     else if (wt.k >= 2048 and wt.rows <= 256) .{ .sk = 8, .tm = 32, .tn = 32, .sgs = 1 }
@@ -1005,9 +1064,13 @@ pub const Model = struct {
             // every token of a row: not on M1 / M2, whose matvecs split the tokens.
             const conv_in_matvec = b.m <= max_rows and md.dev.dynamicCaching();
             if (conv_in_matvec) {
-                try b.add(qkvz.leaf, try md.ker.matvec(.{ .ty = qkvz.ty, .k = qkvz.k, .n = qkvz.rows, .m = b.m, .act = .conv, .conv = .{ .ch = ch, .taps = hp.taps, .slots = b.slots, .slot = hp.gdnState() / 4 } }), &.{
-                    .{ .index = 0, .src = .{ .fixed = qkvz.buf }, .off = qkvz.off }, fx(1, s.x), fx(2, s.qkvz), try b.param(3, "ssm_conv1d.weight"), sl(4, .gdn, conv_state), fx(5, b.ctl),
+                var mat = kernels.Mat{ .ty = qkvz.ty, .k = qkvz.k, .n = qkvz.rows, .m = b.m, .act = .conv, .conv = .{ .ch = ch, .taps = hp.taps, .slots = b.slots, .slot = hp.gdnState() / 4 } };
+                const x_bind = try b.activations(&mat, s.x);
+                const quantized = b.quant;
+                try b.add(qkvz.leaf, try md.ker.matvec(mat), &.{
+                    .{ .index = 0, .src = .{ .fixed = qkvz.buf }, .off = qkvz.off }, x_bind, fx(2, s.qkvz), try b.param(3, "ssm_conv1d.weight"), sl(4, .gdn, conv_state), fx(5, b.ctl),
                 });
+                b.quant = quantized;
             } else try b.linear(qkvz, s.x, s.qkvz, .{ .half_out = true });
             try b.linear(try b.w("ssm_beta_alpha.weight"), s.x, s.ba, .{});
             if (b.m > max_rows) {
@@ -1078,7 +1141,7 @@ pub const Model = struct {
             if (b.m > max_rows) {
                 // Scores, softmax and output in one pass: queries in and output out as halfs.
                 const binds = [_]Bind{ fx(0, s.ah), sl(1, .kv_k, cache), sl(2, .kv_v, cache), fx(3, s.qg), fx(4, s.attn_out), fx(5, b.ctl), fx(6, s.sel) };
-                if (md.nax) try b.kernel("attn_tile", &macros, .{ 0, hp.kv, 1 }, .{ 32, 2, 1 }, &binds) else try b.kernel("attn_walk", &macros, .{ 0, hp.kv, 1 }, .{ 32, 2, 1 }, &binds);
+                if (md.nax and !metal.is_cuda) try b.kernel("attn_tile", &macros, .{ 0, hp.kv, 1 }, .{ 32, 2, 1 }, &binds) else if (metal.is_cuda and hp.heads / hp.kv == 8 and hp.compress == 4 and hp.hd % 64 == 0) try b.kernel("attn_mma", &macros, .{ 0, hp.kv, 1 }, .{ 32, 1, 1 }, &binds) else try b.kernel("attn_walk", &macros, .{ 0, hp.kv, 1 }, .{ 32, 2, 1 }, &binds);
                 return b.linear(try b.w("attn_output.weight"), s.attn_out, s.y, .{ .halfs = true });
             }
             // A KV head's keys are read once for all its query heads, a simdgroup of a threadgroup each; `splits`
@@ -1109,17 +1172,26 @@ pub const Model = struct {
             if (b.m > max_rows) {
                 // The pairs sorted by expert: a bank's weights are then decoded once per tile of an expert's rows.
                 try b.kernel("moe_sort", &.{ mac("EXPERTS", hp.experts), mac("PICKS", hp.picks), mac("TR", b.tile) }, .{ 1, 1, 1 }, .{ wide, 1, 1 }, &.{ fx(0, s.pick), fx(1, s.order), fx(2, s.runs), fx(3, b.ctl) });
-                try b.kernel("moe_rows", &.{ mac("DIM", hp.dim), mac("PICKS", hp.picks) }, .{ (hp.dim / 8 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.xh), fx(1, s.order), fx(2, s.xg), fx(3, b.ctl) });
-                b.last().rows.?.mul = hp.picks;
                 const gate = try b.w("ffn_gate_exps.weight");
                 const up = try b.w("ffn_up_exps.weight");
-                if (gate.ty == up.ty) {
-                    try b.gather(gate, up, s.xg, s.ex_hidden, .swiglu, null);
+                const down = try b.w("ffn_down_exps.weight");
+                if (gate.ty == up.ty and kernels.Kernels.intMma(gate.ty) and kernels.Kernels.intMma(down.ty)) {
+                    // In integers: the tokens' rows once, and the hidden rows, quantized, the banks read as they are.
+                    try b.quantize(s.xh, s.qx, hp.dim, 1, true);
+                    try b.gather(gate, up, s.qx, s.ex_hidden, .swiglu, null, hp.picks);
+                    try b.quantize(s.ex_hidden, s.qh, hp.ffn, hp.picks, true);
+                    try b.gather(down, null, s.qh, s.ex_out, .weigh, null, 0);
                 } else {
-                    try b.gather(gate, null, s.xg, s.ex_gate, .none, null);
-                    try b.gather(up, null, s.xg, s.ex_hidden, .swiglu, s.ex_gate);
+                    try b.kernel("moe_rows", &.{ mac("DIM", hp.dim), mac("PICKS", hp.picks) }, .{ (hp.dim / 8 + 63) / 64, 0, 1 }, .{ 64, 1, 1 }, &.{ fx(0, s.xh), fx(1, s.order), fx(2, s.xg), fx(3, b.ctl) });
+                    b.last().rows.?.mul = hp.picks;
+                    if (gate.ty == up.ty) {
+                        try b.gather(gate, up, s.xg, s.ex_hidden, .swiglu, null, 0);
+                    } else {
+                        try b.gather(gate, null, s.xg, s.ex_gate, .none, null, 0);
+                        try b.gather(up, null, s.xg, s.ex_hidden, .swiglu, s.ex_gate, 0);
+                    }
+                    try b.gather(down, null, s.ex_hidden, s.ex_out, .weigh, null, 0);
                 }
-                try b.gather(try b.w("ffn_down_exps.weight"), null, s.ex_hidden, s.ex_out, .weigh, null);
             } else {
                 try b.swiglu(try b.w("ffn_gate_exps.weight"), try b.w("ffn_up_exps.weight"), s.x, s.ex_gate, s.ex_hidden, true);
                 try b.linear(try b.w("ffn_down_exps.weight"), s.ex_hidden, s.ex_out, .{ .picks = true, .own_rows = true, .act = .weigh });
@@ -1134,10 +1206,20 @@ pub const Model = struct {
             });
         }
 
+        /// A chunk's `per_token` rows of `k` halfs (or, not `half_in`, floats) a token, from `x`, as `quantX`'s records in
+        /// `out`: not again where the last matvec or gemm left those of the same.
+        fn quantize(b: *Builder, x: Buf, out: Buf, k: usize, per_token: usize, half_in: bool) !void {
+            const want = Quantized{ .x = x.key(), .k = k, .xs = if (half_in) 1 else 0, .rows = per_token };
+            if (std.meta.eql(b.quant, want)) return;
+            try b.add("quant_x", try b.md.ker.quantX(k, k, b.m * per_token, half_in), &.{ fx(0, x), fx(1, out) });
+            b.last().rows = .{ .axis = 0, .per = 16, .mul = per_token * (k / 32) };
+            b.quant = want;
+        }
+
         /// An MoE bank over a chunk's sorted pairs (kernels/moe_gather.metal): `.swiglu` leaves the hidden rows as
         /// halfs, already times their routing weights, from the gate rows or, wt a gate bank, from it and its `up`
         /// bank at once; `.weigh` puts each pair's output at its own row.
-        fn gather(b: *Builder, wt: Weight, up: ?Weight, x: Buf, out: Buf, act: kernels.Act, gate: ?Buf) !void {
+        fn gather(b: *Builder, wt: Weight, up: ?Weight, x: Buf, out: Buf, act: kernels.Act, gate: ?Buf, xt: usize) !void {
             const hp = b.md.hp;
             const s = &b.md.scratch;
             var binds: [7]Bind = undefined;
@@ -1155,7 +1237,7 @@ pub const Model = struct {
             binds[nb] = fx(4, s.pick);
             binds[nb + 1] = fx(5, s.order);
             binds[nb + 2] = fx(6, s.runs);
-            try b.add(wt.leaf, try b.md.ker.moeGather(wt.ty, wt.k, wt.rows / hp.experts, hp.experts, act, up != null, b.tile), binds[0 .. nb + 3]);
+            try b.add(wt.leaf, try b.md.ker.moeGather(wt.ty, wt.k, wt.rows / hp.experts, hp.experts, act, up != null, b.tile, xt), binds[0 .. nb + 3]);
             // An expert's last tile may be short: at most one more tile an expert than the pairs fill.
             b.last().rows = .{ .axis = 1, .mul = hp.picks, .per = b.tile, .plus = hp.experts };
         }
@@ -1283,7 +1365,7 @@ pub const Model = struct {
         if (md.programs[@intFromEnum(which)]) |p| return p;
         const hp = md.hp;
         const s = &md.scratch;
-        const tile: usize = if (md.nax) kernels.MOE_TILE_ROWS else if (which == .chunk_small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
+        const tile: usize = if (metal.is_cuda and which == .chunk_small) kernels.MOE_CUDA_SMALL_TILE_ROWS else if (md.nax) kernels.MOE_TILE_ROWS else if (which == .chunk_small) kernels.MOE_SMALL_TILE_ROWS else kernels.MOE_SIMD_TILE_ROWS;
         var b = Builder{ .md = md, .m = which.rows(md.chunk_rows), .slots = which.states(md.slots), .ctl = md.ctl, .tile = tile, .small = which == .chunk_small };
         var prefix: [16]u8 = undefined;
         // Where a slot of the state keeps the last token's streams.
@@ -1397,6 +1479,8 @@ pub const Model = struct {
         }
         md.stageNgrams(st.ids.items, ids);
         md.stageEmbd(ids, false);
+        md.publishCtl(md.ctl, ids.len);
+        if (hp.mtp) md.publishCtl(md.head_ctl, ids.len - @intFromBool(pos == 0));
         try md.run(which, st, pos, ids.len, logits);
         try st.ids.appendSlice(md.gpa, ids);
         st.cur = @intCast(@min(ids.len, which.states(md.slots)) - 1);
@@ -1423,10 +1507,17 @@ pub const Model = struct {
             const first = at + 2 - c;
             md.angles(&ctl.block_cos[0], &ctl.block_sin[0], if (first < n) st.where.items[first] else @splat(@intCast(next + first - n)));
         }
+        md.publishCtl(md.head_ctl, 1);
         try md.run(if (ahead == 0) .draft else .chain, st, at, 1, false);
         var best: [1]Cand = undefined;
         _ = md.top(0, &best);
         return best[0].id;
+    }
+
+    /// Sends the first `n` rows of control block `ctl` to the GPU (a no-op where the CPU and GPU share memory).
+    fn publishCtl(md: *const Model, ctl: Buf, n: usize) void {
+        md.dev.publish(ctl, 0, @offsetOf(Ctl, "ids") + n * 4);
+        inline for (.{ "cos", "sin", "block_cos", "block_sin" }) |field| md.dev.publish(ctl, @offsetOf(Ctl, field), n * rope_pairs * 4);
     }
 
     /// Rope's cos and sin of a token at `at`, frequency i turning by the place on axis i % 3. As the reference: the
@@ -1506,6 +1597,10 @@ pub const Model = struct {
                 cmds = md.dev.concurrent();
             }
         }
+        // The logits' rows, for `top`: a chunk's readout is one row, and none unless it was asked for.
+        const out_rows: usize = if (which == .chunk or which == .chunk_small) @intFromBool(logits) else n;
+        md.dev.fetch(md.scratch.stats, 0, out_rows * 2 * ((hp.vocab + chunk - 1) / chunk) * 4);
+        md.dev.fetch(md.scratch.logits, 0, out_rows * hp.vocab * 4);
         cmds.commit();
         if (first) |f| try f.wait();
         try cmds.wait();
@@ -1568,10 +1663,10 @@ pub const Model = struct {
             // A decode step's few rows are copied sooner than a queue's workers wake.
             if (ids.len <= 4) {
                 for (0..ids.len * hp.ple_heads) |i| row(&ctx, i);
-            } else dispatch_apply_f(ids.len * hp.ple_heads, null, &ctx, row);
+            } else os.parallelFor(ids.len * hp.ple_heads, &ctx, row);
         } else {
-            // Chunk by token so dispatch_apply_f avoids tens of thousands of tiny callbacks and objc_msgSend calls.
-            dispatch_apply_f(ids.len, null, &ctx, struct {
+            // Chunk by token so a parallel loop avoids tens of thousands of tiny callbacks.
+            os.parallelFor(ids.len, &ctx, struct {
                 fn work(p: ?*anyopaque, m: usize) callconv(.c) void {
                     const c: *const Ctx = @ptrCast(@alignCast(p));
                     const base = m * c.heads;
@@ -1582,6 +1677,7 @@ pub const Model = struct {
                 }
             }.work);
         }
+        md.dev.publish(md.scratch.ngrams, 0, ids.len * hp.ple_heads * ctx.row);
     }
 
     /// The token embedding's rows of `ids` into the staging buffer, the MTP head's half of it if `head`: an image's
@@ -1602,7 +1698,8 @@ pub const Model = struct {
         var job = Job{ .md = md, .ids = ids, .to = md.scratch.embd_rows.bytes()[@intFromBool(head) * md.chunk_rows * row ..] };
         if (ids.len <= 4) {
             for (0..ids.len) |i| Job.copy(&job, i);
-        } else dispatch_apply_f(ids.len, null, &job, Job.copy);
+        } else os.parallelFor(ids.len, &job, Job.copy);
+        md.dev.publish(md.scratch.embd_rows, @intFromBool(head) * md.chunk_rows * row, ids.len * row);
     }
 
     /// Touches every page of the n-gram table and the token embedding, so that a row is a copy from memory: on its

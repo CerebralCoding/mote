@@ -1,5 +1,6 @@
 //! The few OS services Mote needs, straight from libc: stdout, a monotonic clock, whole-file reads, directories.
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Formatted write to stdout.
 pub fn out(comptime fmt: []const u8, args: anytype) void {
@@ -34,12 +35,20 @@ pub fn msSince(t0: u64) f64 {
     return @as(f64, @floatFromInt(nowNs() - t0)) / std.time.ns_per_ms;
 }
 
+/// Bytes of the file at `path`, null if there is none.
+pub fn statSize(path: [*:0]const u8) ?u64 {
+    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+    return if (end < 0) null else @intCast(end);
+}
+
 /// Bytes of the file at `path`, 0 if there is none.
 pub fn fileSize(path: []const u8) usize {
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const z = std.fmt.bufPrintSentinel(&pbuf, "{s}", .{path}, 0) catch return 0;
-    var st: std.c.Stat = undefined;
-    return if (std.c.stat(z, &st) == 0) @intCast(st.size) else 0;
+    return @intCast(statSize(z) orelse 0);
 }
 
 /// The whole file at `path`, caller frees.
@@ -75,13 +84,19 @@ pub fn makeDirs(path: [:0]u8) void {
 /// The directory holding the running executable (no trailing slash), symlinks resolved: a package manager
 /// puts `bin/mote` beside `libexec/mote`, and `kernels/` is beside the binary, not the link.
 pub fn exeDir(buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
-    var n: u32 = buf.len;
-    if (_NSGetExecutablePath(buf, &n) != 0) return error.NameTooLong;
+    if (builtin.os.tag == .macos) {
+        var n: u32 = buf.len;
+        if (_NSGetExecutablePath(buf, &n) != 0) return error.NameTooLong;
+    } else {
+        const n = std.os.linux.readlink("/proc/self/exe", buf, buf.len);
+        if (@as(isize, @bitCast(n)) <= 0) return error.NameTooLong;
+        buf[n] = 0;
+    }
     return dirname(try resolve(buf));
 }
 
-/// The executable path as `_NSGetExecutablePath` gave it, followed through symlinks when it is one. A path
-/// realpath cannot follow is used as it is.
+/// The executable path as the system gave it, followed through symlinks when it is one. A path realpath cannot
+/// follow is used as it is.
 fn resolve(buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
     var zbuf: [std.fs.max_path_bytes]u8 = undefined;
     const z = try std.fmt.bufPrintSentinel(&zbuf, "{s}", .{std.mem.sliceTo(buf, 0)}, 0);
@@ -95,6 +110,19 @@ fn dirname(path: []const u8) ![]const u8 {
 
 extern "c" fn _NSGetExecutablePath(buf: [*]u8, size: *u32) c_int;
 
+/// `bytes` into the file at `path`, whole or not at all: written beside it and renamed over it.
+pub fn writeFileAtomic(path: []const u8, bytes: []const u8) void {
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    var tbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&pbuf, "{s}", .{path}, 0) catch return;
+    const t = std.fmt.bufPrintSentinel(&tbuf, "{s}.{d}.tmp", .{ path, std.c.getpid() }, 0) catch return;
+    const fd = std.c.open(t, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    if (fd < 0) return;
+    writeAll(fd, bytes);
+    _ = std.c.close(fd);
+    if (std.c.rename(t, z) != 0) _ = std.c.unlink(t);
+}
+
 pub const Mutex = struct {
     m: std.c.pthread_mutex_t = .{},
 
@@ -106,3 +134,83 @@ pub const Mutex = struct {
         _ = std.c.pthread_mutex_unlock(&self.m);
     }
 };
+
+/// Runs `work(ctx, i)` for every i below `count`, over all the CPUs, and returns when the last is done: GCD's
+/// dispatch_apply on macOS, a pool of workers kept waiting between calls elsewhere.
+pub fn parallelFor(count: usize, ctx: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void {
+    if (builtin.os.tag == .macos) return dispatch_apply_f(count, null, ctx, work);
+    pool.run(count, ctx, work);
+}
+
+extern "c" fn dispatch_apply_f(iterations: usize, queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void;
+
+const Pool = struct {
+    const Work = *const fn (?*anyopaque, usize) callconv(.c) void;
+
+    /// One call at a time.
+    call: Mutex = .{},
+    lock: Mutex = .{},
+    wake: std.c.pthread_cond_t = .{},
+    done: std.c.pthread_cond_t = .{},
+    started: bool = false,
+    workers: usize = 0,
+    generation: u64 = 0,
+    finished: usize = 0,
+    next: std.atomic.Value(usize) = .init(0),
+    count: usize = 0,
+    ctx: ?*anyopaque = null,
+    work: ?Work = null,
+
+    fn run(self: *Pool, count: usize, ctx: ?*anyopaque, work: Work) void {
+        self.call.lock();
+        defer self.call.unlock();
+        if (!self.started) {
+            self.started = true;
+            const cpus = std.Thread.getCpuCount() catch 1;
+            for (1..@min(cpus, 16)) |_| {
+                const t = std.Thread.spawn(.{}, loop, .{self}) catch break;
+                t.detach();
+                self.workers += 1;
+            }
+        }
+        self.lock.lock();
+        self.count = count;
+        self.ctx = ctx;
+        self.work = work;
+        self.finished = 0;
+        self.next.store(0, .release);
+        self.generation += 1;
+        _ = std.c.pthread_cond_broadcast(&self.wake);
+        self.lock.unlock();
+        self.claim();
+        self.lock.lock();
+        while (self.finished < self.workers) _ = std.c.pthread_cond_wait(&self.done, &self.lock.m);
+        self.lock.unlock();
+    }
+
+    /// Takes indices until none are left.
+    fn claim(self: *Pool) void {
+        while (true) {
+            const i = self.next.fetchAdd(1, .acq_rel);
+            if (i >= self.count) return;
+            self.work.?(self.ctx, i);
+        }
+    }
+
+    fn loop(self: *Pool) void {
+        var seen: u64 = 0;
+        while (true) {
+            self.lock.lock();
+            while (self.generation == seen) _ = std.c.pthread_cond_wait(&self.wake, &self.lock.m);
+            seen = self.generation;
+            self.lock.unlock();
+            self.claim();
+            self.lock.lock();
+            self.finished += 1;
+            if (self.finished == self.workers) _ = std.c.pthread_cond_signal(&self.done);
+            self.lock.unlock();
+        }
+    }
+};
+
+var pool: Pool = .{};

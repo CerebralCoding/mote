@@ -2,6 +2,7 @@
 //! Lifted from mlx-serve (src/sdk/quant/gguf/gguf.zig) and trimmed.
 const std = @import("std");
 const quants = @import("quants.zig");
+const os = @import("os.zig");
 const GgmlType = quants.GgmlType;
 
 pub const Error = error{ BadMagic, UnsupportedVersion, Truncated, BadValueType, BadTensor, DuplicateKey } || std.mem.Allocator.Error;
@@ -258,8 +259,7 @@ pub const File = struct {
         for (0..2) |_| {
             for (candidates) |rel| {
                 const full = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, rel }, 0);
-                var st: std.c.Stat = undefined;
-                if (std.c.stat(full, &st) == 0) return full;
+                if (os.statSize(full) != null) return full;
             }
             const ngram_dir = try std.fmt.allocPrintSentinel(a, "{s}/ngram", .{dir}, 0);
             if (std.c.opendir(ngram_dir)) |d| {

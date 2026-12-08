@@ -173,6 +173,16 @@ pub const Device = struct {
         return keep(b);
     }
 
+    /// A buffer the host reads and writes: on Metal every buffer is, and `publish` / `fetch` have nothing to move
+    /// (they do on CUDA, where the host's copy is apart from the GPU's).
+    pub fn hostBuffer(self: Device, len: usize) !Buffer {
+        return self.buffer(len);
+    }
+
+    pub fn publish(_: Device, _: Buffer, _: usize, _: usize) void {}
+
+    pub fn fetch(_: Device, _: Buffer, _: usize, _: usize) void {}
+
     /// A buffer over caller memory (page-aligned address and length), which must outlive it.
     pub fn bufferNoCopy(self: Device, bytes: []align(std.heap.page_size_min) const u8) !Buffer {
         const b = msg(Id, self.dev, "newBufferWithBytesNoCopy:length:options:deallocator:", .{ bytes.ptr, bytes.len, @as(usize, 0), @as(Id, null) }) orelse return error.NoCopyBufferFailed;
@@ -276,6 +286,11 @@ pub const Buffer = struct {
     pub fn as(self: Buffer, comptime T: type) []T {
         const b = self.bytes();
         return @as([*]T, @ptrCast(@alignCast(b.ptr)))[0 .. b.len / @sizeOf(T)];
+    }
+
+    /// What `==` on two buffers asks: the same object.
+    pub fn key(self: Buffer) usize {
+        return @intFromPtr(self.id);
     }
 
     pub fn deinit(self: Buffer) void {
