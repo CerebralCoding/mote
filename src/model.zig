@@ -59,6 +59,8 @@ const slots_memory = 20 << 30;
 const rope_pairs = 32;
 /// Logits per `logit_stats` chunk.
 const chunk = 512;
+/// Logits `top` compares to the list's floor at once.
+const scan_lanes = 16;
 /// The most n-gram hash heads a model may have.
 const max_heads = 64;
 /// libdispatch's parallel for (queue null: the default pool).
@@ -1728,13 +1730,26 @@ pub const Model = struct {
         for (stats, 0..) |s, c| {
             // A chunk whose maximum would not make the list holds nothing that would.
             if (n == out.len and s[0] <= out[n - 1].logit) continue;
-            const first = c * chunk;
-            for (logits[first..@min(first + chunk, vocab)], first..) |v, id| {
-                if (n == out.len and v <= out[n - 1].logit) continue;
-                if (n < out.len) n += 1;
-                var at = n - 1;
-                while (at > 0 and out[at - 1].logit < v) : (at -= 1) out[at] = out[at - 1];
-                out[at] = .{ .id = @intCast(id), .logit = v };
+            const end = @min((c + 1) * chunk, vocab);
+            var first = c * chunk;
+            while (first < end) {
+                // A full block with nothing above the list's floor holds nothing for it (a NaN is not below it).
+                if (n == out.len and first + scan_lanes <= end) {
+                    const v: @Vector(scan_lanes, f32) = logits[first..][0..scan_lanes].*;
+                    if (@reduce(.And, v <= @as(@Vector(scan_lanes, f32), @splat(out[n - 1].logit)))) {
+                        first += scan_lanes;
+                        continue;
+                    }
+                }
+                const upto = @min(first + scan_lanes, end);
+                for (logits[first..upto], first..) |v, id| {
+                    if (n == out.len and v <= out[n - 1].logit) continue;
+                    if (n < out.len) n += 1;
+                    var at = n - 1;
+                    while (at > 0 and out[at - 1].logit < v) : (at -= 1) out[at] = out[at - 1];
+                    out[at] = .{ .id = @intCast(id), .logit = v };
+                }
+                first = upto;
             }
         }
         return best + @as(f32, @floatCast(@log(total)));
